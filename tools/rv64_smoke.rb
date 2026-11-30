@@ -29,3 +29,18 @@ rescue Errno::EINVAL => e
   p e.class
 end
 # => Errno::EINVAL
+# A child's standard three are blocking, as ruby makes them before exec. The
+# emulator's host can set O_NONBLOCK but not clear it, so a spawn that hands
+# the child a descriptor this process made non-blocking (an IO.pipe end) is
+# refused -- the child would otherwise stop at the first full pipe -- while
+# one that redirects no such descriptor runs.
+p system("true")
+# => true
+r, w = IO.pipe
+begin
+  Process.wait(spawn("true", out: w))
+  p :spawned_with_a_nonblocking_stdout
+rescue NotImplementedError => e
+  p e.class
+end
+# => NotImplementedError

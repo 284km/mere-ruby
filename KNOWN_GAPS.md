@@ -185,13 +185,23 @@ catch is a class or module body still reads so.)
 Where a shim only refines an answer the machine can give, its absence falls
 back to that answer instead: Math.cbrt is libm's cbrt without the glibc
 correction, File::Stat has whole-second times, Process.clock_gettime reads the
-wall clock for every clock id, IO#pathconf's names are empty (Etc defines no
-PC_* constants), and a child's descriptors have no non-blocking flag to clear.
-The process CPU clock is absent (see the GC section). What the startup, every
-collection, the exit and every write ask -- getpid, the signal setup, the
-rlimit table, the CPU clock, NKF's cleanup, the errno of a refused write -- is
-asked so that a refusal is answered, never raised. CI compiles this tree for
-RV64 and runs tools/rv64_smoke.rb on the emulator (the rv64-build job).
+wall clock for every clock id, and IO#pathconf's names are empty (Etc defines
+no PC_* constants). The process CPU clock is absent (see the GC section).
+
+A child's standard three are made blocking before it starts, as ruby makes
+them before exec. The emulator's host can set O_NONBLOCK (IO.pipe sets it on
+both ends) but has no way to clear it, so a spawn or system that hands the
+child a descriptor this process made non-blocking -- `spawn(cmd, out: w)` with
+`r, w = IO.pipe` -- raises NotImplementedError ("mr_fd_clear_nonblock()
+function is unimplemented on this machine") instead of starting a child whose
+output would stop at the first full pipe. One that hands it no such descriptor
+runs, and so do IO.popen and backticks.
+
+What the startup, every collection, the exit and every write ask -- getpid,
+the signal setup, the rlimit table, the CPU clock, NKF's cleanup, the errno of
+a refused write -- is asked so that a refusal is answered, never raised. CI
+compiles this tree for RV64 and runs tools/rv64_smoke.rb on the emulator (the
+rv64-build job).
 
 ## IO#timeout bounds descriptor reads and writes
 
