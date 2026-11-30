@@ -1013,20 +1013,23 @@ unless defined?(::Ripper)
               children.reverse_each { |child| pending << [child, false] }
             end
           end
-          prefix = lambda do |node|
-            next unless node && node.location.start_offset < cutoff
-            if node.is_a?(CallNode) && node.block.is_a?(BlockNode) &&
-                openings.include?(node.block.opening_loc.start_offset)
-              visit(node.copy(block: nil))
-              visit(node.block.parameters)
-              prefix.call(node.block.body)
-            elsif node.location.end_offset <= cutoff && !incomplete[node.node_id]
-              visit(node)
-            else
-              node.compact_child_nodes.each { |child| prefix.call(child) }
+          __parse_incomplete_prefix_node(result.value, cutoff, openings, incomplete)
+        end
+
+        def __parse_incomplete_prefix_node(node, cutoff, openings, incomplete)
+          return unless node && node.location.start_offset < cutoff
+          if node.is_a?(CallNode) && node.block.is_a?(BlockNode) &&
+              openings.include?(node.block.opening_loc.start_offset)
+            visit(node.copy(block: nil))
+            visit(node.block.parameters)
+            __parse_incomplete_prefix_node(node.block.body, cutoff, openings, incomplete)
+          elsif node.location.end_offset <= cutoff && !incomplete[node.node_id]
+            visit(node)
+          else
+            node.compact_child_nodes.each do |child|
+              __parse_incomplete_prefix_node(child, cutoff, openings, incomplete)
             end
           end
-          prefix.call(result.value)
         end
 
         # (one error, dispatched as parse.y reports it)
