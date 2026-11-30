@@ -13,28 +13,31 @@ Original CRuby file comparison: unchanged `ruby/test_m17n.rb`, selectors `test_g
 evaluator/VM, and candidate evaluator/VM. Loading `ruby/test_string.rb` was also attempted, but the reference lacks its
 real `-test-/string` extension; that attempt is not counted as a pass, and no stub or test edit was used.
 
-Validation uses clean ruby 4.0.10 via `tools/ref_ruby.sh`, base `08a452eb`, and candidate binary SHA-256 `a2dac4f3a98fbc4a3bda7bbb700fee2a8303b9d45e4fee31662724b898c5a8de`. Evaluator runs leave `MERE_RUBY_VM` unset.
+Merged main **9d1c0f32** (#409 included) and rebuilt with pinned Mere 9dec2ff6, mgz 661a01d8, ordinary O2. Reference:
+clean ruby 4.0.10 via `tools/ref_ruby.sh`. Native candidate SHA-256:
+`6d7191fb2f3cf013816f5f885ae40b77eef550663b5106138866adee3f9c86d2`. All runtime input hashes are checked before and
+after validation; evaluator runs leave `MERE_RUBY_VM` unset.
 
-- `sh run_corpus.sh --both`: attempted; exits 1 before corpus comparisons at the inherited StrBuf gate failure in `read_path_whole` / `read_path_at`. The same gate fails on the base. This is **not** recorded as a passing sweep.
-- `MERE_RUBY_VM=1 sh tools/iseq/vm_corpus.sh -j 2`: **1040/1040 on the VM, 0 fallback, 0 FAIL**, including the new fixture.
-- Source checks: gc_roots, dup_defs, dead_defs, meth_writes, iv_door, name_spec, rx_caps, ns_names, name_len,
-  bracket_depth, packed GC mark checks (O2 and ASan/UBSan), record_hygiene, and staged/unstaged whitespace checks pass.
-  `strbuf_region_check.py` fails identically on main and the candidate; no allowlist or suppression was added. See the
-  existing [main gate report](https://github.com/284km/mere-ruby/pull/373#issuecomment-7239786026).
+- `sh run_corpus.sh --both`: **1040/1040 PASS**, index on/off.
+- `MERE_RUBY_VM=1 sh run_corpus.sh --both`: **1040/1040 PASS**, index on/off.
+- `MERE_RUBY_VM=1 sh tools/iseq/vm_corpus.sh -j 2`: **1040 on the VM, 0 fallback, 0 FAIL**.
+- All source gates pass, including `strbuf_region_check.py`, GC roots, duplicate/dead definitions, method writes, ivar
+  door, names/namespaces/lengths, regexp captures and bracket depth. Packed GC mark checks pass under O2 and ASan/UBSan.
+  `record_hygiene` and staged/unstaged whitespace checks pass.
+- The same original `ruby/test_m17n.rb` selection was rerun against current main and the integrated candidate: **6 tests, 15 assertions, 0 failures/errors/skips**, on all five reference/main/candidate sides.
 
-Native measurements below use `MERE_RUBY_GC_TIGHT=1 --seed=1`, three alternating main/candidate pairs per engine.
-Instructions are the median; peak RSS is the maximum of the three runs, in MiB. These are measurements of the same
-pinned binaries, not independent ordinary runs.
+`bench/string_substitution_blocks.rb normal 10000 --seed=1` and `large 20 --seed=1` were remeasured on current main and
+the integrated candidate. The latter repeatedly substitutes a 40,000-character string. Each engine uses
+`MERE_RUBY_GC_TIGHT=1`, fixed seed 1, three alternating main/candidate pairs. Instructions are medians; RSS is the
+maximum of three runs in MiB.
 
 | Workload | Engine | Instructions, main → candidate | Change | Max RSS, main → candidate |
 |---|---|---:|---:|---:|
-| normal | evaluator | 1,624,693,621 → 1,630,924,439 | +0.384% | 89.906 → 89.891 |
-| normal | VM | 1,499,892,528 → 1,500,328,930 | +0.029% | 90.984 → 90.922 |
-| large | evaluator | 16,189,678,595 → 16,197,780,617 | +0.050% | 107.312 → 107.422 |
-| large | VM | 15,435,912,425 → 15,441,681,450 | +0.037% | 107.781 → 107.828 |
+| normal | evaluator | 1,623,498,312 → 1,623,759,299 | +0.016% | 89.797 → 89.750 |
+| normal | VM | 1,498,291,870 → 1,498,324,473 | +0.002% | 90.672 → 90.734 |
+| large | evaluator | 16,159,970,130 → 16,175,191,517 | +0.094% | 107.922 → 107.266 |
+| large | VM | 15,459,646,944 → 15,469,089,158 | +0.061% | 107.797 → 108.547 |
 
-Reproduce with `bench/string_substitution_blocks.rb normal 10000 --seed=1` and `large 20 --seed=1`; the latter
-repeatedly substitutes a 40,000-character string. The large-run peak increase is 112 KiB on the evaluator and 48 KiB on
-the VM (about 0.1%); normal-run peaks are slightly lower. No GC/arena policy change is included.
-
-Implementation and focused/VM checks are complete. The PR remains draft while the standard corpus preflight is blocked by main's inherited gate failure.
+No collector or arena-policy changes are included. The earlier standard-corpus preflight failure was inherited from the
+pre-#409 base; the current integrated head passes that gate and all three sweeps above. Local validation is complete;
+exact-head re-review and hosted CI remain, with no queue exception or merge-hold waiver claimed.
