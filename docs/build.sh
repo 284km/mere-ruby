@@ -28,19 +28,10 @@ wasm-opt --enable-tail-call -O1 "$nt/mere-ruby.raw.wasm" -o "$here/mere-ruby.was
 rm -f "$here/mere-ruby.wat"
 echo "built $here/mere-ruby.wasm ($(wc -c < "$here/mere-ruby.wasm" | tr -d ' ') bytes)"
 
-# A rebuild picks up the compiler's lowering changes, and a Wasm module does not
-# instantiate at all if one import is missing a stub -- which is how the page
-# broke the last two times. Ask the module what it wants, and ask the page for it.
-# (v0.1.277 added __lang_float_of_str_ok this way: validity comes back separately
-# from the value, because the host answers NaN for both "nan" and "not a float".)
-node "$here/smoke.mjs" --check-imports
-
-# Browsers have no process CPU clock. Its startup import must be callable,
-# ABI-correct, and leave the interpreter able to reject profiling explicitly.
-cpu_probe='begin; GC::Profiler.enable; puts :unexpected_cpu_clock; rescue NotImplementedError; puts :cpu_unavailable; end'
-if [ "$(node --stack-size=8000 "$here/smoke.mjs" "$cpu_probe")" != "cpu_unavailable" ]; then
-  echo 'the playground did not reject the unavailable CPU clock'; exit 1
-fi
+# A rebuild picks up the compiler's lowering changes: the page's host has to
+# answer every import, and the CPU clock and the portable layers (the checks
+# CI's wasm-build job runs on a module built from the source).
+sh "$root/tools/wasm_page_check.sh"
 
 # ... and the page has to AGREE with the native build, not merely run. smoke.mjs
 # drives this .wasm with index.html's own host code; a bigger JS stack than
@@ -70,5 +61,3 @@ RUBY
 else
   echo "skipping the comparison: it needs ../mere-ruby and node"
 fi
-python3 "$root/unittest/openssl_wasm_check.py"
-python3 "$root/unittest/network_wasm_check.py"

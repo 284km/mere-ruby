@@ -569,9 +569,31 @@ import "ic/m_ic_nodes.mere";
 // a plain extern int would truncate nanoseconds at the C ABI boundary.
 extern fn mr_gc_process_cpu_time: unit -> float;
 extern fn mr_clock_read: int -> float;
+// The process CPU clock in seconds, or a negative Float where there is none.
+// That is the host's contract (tools/process_glue.c answers -1.0 when even
+// clock() fails; the playground's host always does), and a target with no C
+// library at all -- RISC-V, where the program is the machine -- refuses the
+// extern by a named failure, which is answered the same way here: this runs
+// at startup and around every collection, outside any Ruby frame, so the
+// failure would otherwise end every program before its first line.
+let gc_cpu_seconds = fn (u: unit) -> try_or (fn (u9: unit) -> mr_gc_process_cpu_time ()) (0.0 - 1.0);
+// Process.clock_gettime's other clocks, by kind; where the platform's reader
+// is absent (a target with no C library) every one is Mere's own wall clock,
+// as all of them were before the reader.
+// (asked once, at the first read, whether the reader is there: m_state's
+//  math_cbrt says why then and not at startup)
+let clock_read_have = vec_new ();
+let clock_read_any = fn (kind: int) ->
+  let _ = (if vec_len clock_read_have > 0 then ()
+           else vec_push clock_read_have (try_or (fn (u9: unit) -> let _ = mr_clock_read 1 in 1) 0)) in
+  if vec_get clock_read_have 0 == 1 then mr_clock_read kind else time ();
+// ...in nanoseconds, -1 for none
+let gc_cpu_ns = fn (u: unit) ->
+  let s9 = gc_cpu_seconds () in
+  if s9 < 0.0 then 0 - 1 else int_of_float (s9 * 1000000000.0);
 let gc_state =
   (let t = map_new () in
-   let _ = map_set t "prof_epoch" (int_of_float (mr_gc_process_cpu_time () * 1000000000.0)) in
+   let _ = map_set t "prof_epoch" (gc_cpu_ns ()) in
    t);
 // THE KNOBS EVERY STATEMENT READS, as slots rather than gc_state's string
 // keys: gc_safe_now and gc_pressure run between any two statements, and their
@@ -2983,7 +3005,7 @@ let gc_collect = fn env -> fn world ->
 // other, and the env in hand is handed over (gc_off_env) to be rooted as before.
 let gc_off_env = map_new ();
 let gc_collect_any = fn env -> fn world ->
-  let before9 = int_of_float (mr_gc_process_cpu_time () * 1000000000.0) in
+  let before9 = gc_cpu_ns () in
   let countweak9 = fn (u9: unit) ->
     if map_len weak_k == 0 then 0 else
     (let n9 = vec_new () in
@@ -3005,7 +3027,7 @@ let gc_collect_any = fn env -> fn world ->
      let _ = map_delete gc_state "inbody" in
      map_delete gc_off_env 0)
   else gc_collect env world) in
-  let after9 = int_of_float (mr_gc_process_cpu_time () * 1000000000.0) in
+  let after9 = gc_cpu_ns () in
   let _ = map_set gc_state "latest_by" by9 in
   let _ = map_set gc_state "weak_seen" weak9 in
   let _ = map_set gc_state "weak_kept" (countweak9 ()) in
@@ -3030,8 +3052,11 @@ let gc_collect_any = fn env -> fn world ->
   if flag_on gc_state "prof" then
     (let n9 = (if map_has gc_state "prof_n" then map_get gc_state "prof_n" else 0) in
      let k9 = "prof:" ++ str_of_int n9 in
-     let _ = map_set gc_state (k9 ++ ":ns") (after9 - before9) in
-     let _ = map_set gc_state (k9 ++ ":at") (before9 - map_get gc_state "prof_epoch") in
+     // (with no CPU clock both are 0, as ruby's gc.c records them when
+     //  current_process_time fails: the run is still recorded)
+     let epoch9 = map_get gc_state "prof_epoch" in
+     let _ = map_set gc_state (k9 ++ ":ns") (if before9 < 0 || after9 < before9 then 0 else after9 - before9) in
+     let _ = map_set gc_state (k9 ++ ":at") (if before9 < 0 || epoch9 < 0 then 0 else before9 - epoch9) in
      let _ = map_set gc_state (k9 ++ ":by") by9 in
      map_set gc_state "prof_n" (n9 + 1))
   else ();
@@ -22364,7 +22389,8 @@ and invoke_val_c0_inner = fn env -> fn world -> fn blk -> fn (recv0: Val) -> fn 
           let rc9 = try_or (fn (u: unit) -> (if follow9 then file_stat (sget ph9) else file_lstat (sget ph9))) (0 - 2) in
           if rc9 == 0 - 2 then VSym "unavailable"
           else if rc9 != 0 then VNil
-          else arr_new (stat_fields_ns (mr_stat_times (sget ph9) (if follow9 then 1 else 0) 0) (stat_fields_from 0)))
+          // (no nanoseconds where the shim is absent: m_state's stat_times_or_none)
+          else arr_new (stat_fields_ns (stat_times_or_none (sget ph9) (if follow9 then 1 else 0) 0) (stat_fields_from 0)))
        | _ -> VNil)
     // File.__fstat_fields(fd): the same 13 numbers of fstat(2) on an open
     // descriptor -- a file unlinked while open still has them -- the errno
@@ -22375,7 +22401,7 @@ and invoke_val_c0_inner = fn env -> fn world -> fn blk -> fn (recv0: Val) -> fn 
          (let rc9 = try_or (fn (u: unit) -> file_fstat fd9) (0 - 2) in
           if rc9 == 0 - 2 then VSym "unavailable"
           else if rc9 != 0 then VInt (fd_last_errno ())
-          else arr_new (stat_fields_ns (mr_stat_times "" 2 fd9) (stat_fields_from 0)))
+          else arr_new (stat_fields_ns (stat_times_or_none "" 2 fd9) (stat_fields_from 0)))
        | _ -> VSym "unavailable")
     // File.__utime(path, atime, mtime): utime(2) in seconds, 0 or -1, and
     // :unavailable where the device is refused (File.utime then runs touch)
@@ -22489,7 +22515,10 @@ and invoke_val_c0_inner = fn env -> fn world -> fn blk -> fn (recv0: Val) -> fn 
     else if str_eq c "IO" && (str_len name == 8 && str_eq name "__sched?") then VBool fb_can_suspend
     // (IO#pathconf: fpathconf(3) by the name Etc::PC_* stands for; nil for
     //  no limit, -errno for a refusal)
-    else if str_eq c "IO" && (str_len name == 16 && str_eq name "__pathconf_names") then mkstr (fd_pathconf_names ())
+    else if str_eq c "IO" && (str_len name == 16 && str_eq name "__pathconf_names") then
+      // (none where the target has no fpathconf: Etc's module body asks at
+      //  `require "etc"`, so a refusal there ended tmpdir and fileutils too)
+      mkstr (pathconf_names_or_none ())
     else if str_eq c "IO" && (str_len name == 14 && str_eq name "__pathconf_var") then
       (match args with Cons (VStr h, _) -> VInt (fd_pathconf_var (sget h)) | _ -> VInt (0 - 1))
     else if str_eq c "IO" && (str_len name == 10 && str_eq name "__pathconf") then
@@ -23876,7 +23905,7 @@ and invoke_val_c0_inner = fn env -> fn world -> fn blk -> fn (recv0: Val) -> fn 
        else if (str_len name == 5 && str_eq name "asinh") then (match args with Cons (v, _) -> VFlt (asinh (to_f v)) | _ -> VFlt 0.0)
        else if (str_len name == 5 && str_eq name "acosh") then (match args with Cons (v, _) -> VFlt (acosh (to_f v)) | _ -> VFlt 0.0)
        else if (str_len name == 5 && str_eq name "atanh") then (match args with Cons (v, _) -> VFlt (atanh (to_f v)) | _ -> VFlt 0.0)
-       else if (str_len name == 4 && str_eq name "cbrt") then (match args with Cons (v, _) -> VFlt (mr_math_cbrt (to_f v)) | _ -> VFlt 0.0)
+       else if (str_len name == 4 && str_eq name "cbrt") then (match args with Cons (v, _) -> VFlt (math_cbrt (to_f v)) | _ -> VFlt 0.0)
        else if (str_len name == 4 && str_eq name "log2") then (match args with Cons (v, _) -> VFlt (big_log2 v) | _ -> VFlt 0.0)
        else if (str_len name == 5 && str_eq name "log10") then (match args with Cons (v, _) -> VFlt (big_log10 v) | _ -> VFlt 0.0)
        // below -1 is outside log1p's domain, a DomainError as ruby says it
@@ -25923,10 +25952,9 @@ and invoke_val_c0_inner = fn env -> fn world -> fn blk -> fn (recv0: Val) -> fn 
       (let get9 = fn (k9: str) -> (if map_has gc_state k9 then map_get gc_state k9 else 0) in
        match args with
        | Cons (VInt 0, _) -> VBool (flag_on gc_state "prof")
-       | Cons (VInt 1, _) ->
-         (if get9 "prof_epoch" < 0 then
-            raise_exc world "NotImplementedError" "this platform has no process CPU clock"
-          else (let _ = map_set gc_state "prof" 1 in VNil))
+       // (where there is no CPU clock the profiler still runs and records
+       //  each collection's time as 0.0, as ruby's does)
+       | Cons (VInt 1, _) -> (let _ = map_set gc_state "prof" 1 in VNil)
        | Cons (VInt 2, _) -> (let _ = map_set gc_state "prof" 0 in VNil)
        | Cons (VInt 3, _) ->
          (let rec clear9 = fn (i9: int) ->
@@ -26963,8 +26991,8 @@ and invoke_val_c0_inner = fn env -> fn world -> fn blk -> fn (recv0: Val) -> fn 
     //   test at -3.35 s and the runner could not read that line. The prelude
     //   now names the kind of clock (tools/process_glue.c lists them).
     else if str_eq c "Process" && (str_len name == 12 && str_eq name "__clock_read") then
-      (match args with Cons (VInt k9, _) -> VFlt (mr_clock_read k9) | _ -> VFlt (mr_clock_read 1))
-    else if str_eq c "Process" && str_eq name "__process_cpu" then VFlt (mr_gc_process_cpu_time ())
+      (match args with Cons (VInt k9, _) -> VFlt (clock_read_any k9) | _ -> VFlt (clock_read_any 1))
+    else if str_eq c "Process" && str_eq name "__process_cpu" then VFlt (gc_cpu_seconds ())
     // the two primitives the prelude's spawn / wait are written over: one
     // `sh -c` run to completion (its exit status back, and $? untouched --
     // spawn is not wait), and $? itself, which ruby code cannot assign
@@ -58641,7 +58669,9 @@ and io_fd_prim = fn world -> fn (name: str) -> fn (args: Val list) ->
     (let r = io_set_nonblocking (ia 0) in let _ = (if r >= 0 then map_set fd_nb (ia 0) 1 else ()) in VInt r)
   // ...and off again, for a child's standard three (Process.__std_blocking)
   else if str_eq name "__fdblock" then
-    (let r = mr_fd_clear_nonblock (ia 0) in let _ = (if r >= 0 && map_has fd_nb (ia 0) then map_delete fd_nb (ia 0) else ()) in VInt r)
+    // (0 where the target has no fcntl: nothing was made non-blocking there)
+    (let r = fd_clear_nonblock_or_none (ia 0) in
+     let _ = (if r >= 0 && map_has fd_nb (ia 0) then map_delete fd_nb (ia 0) else ()) in VInt r)
   // pipe(2): the two descriptors, read end first, as they come -- blocking.
   // The layer's IO.pipe makes its own ends non-blocking (see there); a pipe
   // handed to a CHILD must not be, since the child reads and writes it with
