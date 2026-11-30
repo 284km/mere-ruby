@@ -29,14 +29,24 @@ rescue Errno::EINVAL => e
   p e.class
 end
 # => Errno::EINVAL
+# ...nor a thread CPU clock: no other clock stands in for it
+begin
+  Process.clock_gettime(Process::CLOCK_THREAD_CPUTIME_ID)
+rescue Errno::EINVAL => e
+  p e.class
+end
+# => Errno::EINVAL
 # A child's standard three are blocking, as ruby makes them before exec. The
 # emulator's host can set O_NONBLOCK but can neither clear nor read it, so only
 # a descriptor this process opened and never made non-blocking is known to be
 # clear: a spawn handing the child anything else -- an IO.pipe end (which this
 # process made non-blocking) or its own inherited stdio (whose flag the parent
 # may have set) -- is refused, since the child would otherwise stop at the
-# first full pipe. tools/rv64_smoke.sh also runs this file with the emulator's
-# own stdout non-blocking.
+# first full pipe. A backtick runs while it takes the one-call path, and is
+# refused once a descriptor above 2 is held (it then spawns, handing the child
+# this process's inherited stdin and stderr).
+p `echo plain`
+# => "plain\n"
 null_in = File.open(File::NULL)
 null_out = File.open(File::NULL, "w")
 p system("true", in: null_in, out: null_out, err: null_out)
@@ -52,6 +62,13 @@ end
 begin
   system("true")
   p :spawned_with_inherited_stdio
+rescue NotImplementedError => e
+  p e.class
+end
+# => NotImplementedError
+begin
+  `echo held`
+  p :backtick_with_a_descriptor_held
 rescue NotImplementedError => e
   p e.class
 end

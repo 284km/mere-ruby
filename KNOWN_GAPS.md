@@ -185,8 +185,10 @@ catch is a class or module body still reads so.)
 Where a shim only refines an answer the machine can give, its absence falls
 back to that answer instead: Math.cbrt is libm's cbrt without the glibc
 correction, File::Stat has whole-second times, Process.clock_gettime reads the
-wall clock for every clock id, and IO#pathconf's names are empty (Etc defines
-no PC_* constants). The process CPU clock is absent (see the GC section).
+wall clock for every clock id but the CPU ones, and IO#pathconf's names are
+empty (Etc defines no PC_* constants). There is no CPU clock: the process one
+(see the GC section) and the thread one (CLOCK_THREAD_CPUTIME_ID) raise
+Errno::EINVAL, as ruby does for a clock it cannot read.
 
 A child's standard three are made blocking before it starts, as ruby makes
 them before exec. The emulator's host can set O_NONBLOCK (IO.pipe sets it on
@@ -199,8 +201,11 @@ full pipe: an IO.pipe end (`spawn(cmd, out: w)`), and also this process's own
 inherited stdio, which the parent may have made non-blocking -- so a plain
 `system("cmd")` is refused there. One whose standard three are all redirected
 to files this process opened runs (`system(cmd, in: File.open(File::NULL),
-out: f, err: f)`, with `f` a File opened for writing). Backticks do not clear the child's descriptors on any
-platform here and run as they do natively.
+out: f, err: f)`, with `f` a File opened for writing). A backtick runs while
+it takes its one-call path, which clears nothing; once the program holds a
+descriptor above 2 that is not kept across exec (any open File or IO.pipe),
+or runs it off the main thread, the backtick spawns instead
+(Process.__bt_async) and is refused like a plain system.
 
 What the startup, every collection, the exit and every write ask -- getpid,
 the signal setup, the rlimit table, the CPU clock, NKF's cleanup, the errno of

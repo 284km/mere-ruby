@@ -7,9 +7,11 @@
 #   sh tools/wasm_page_check.sh                     docs/mere-ruby.wasm
 #   SMOKE_WASM=/path/to/mere-ruby.wasm sh tools/wasm_page_check.sh
 #
-# docs/build.sh runs it on what it just built; CI's wasm-build job on a module
-# emitted from the checked-out source -- not on the committed one, which only
-# changes when someone rebuilds the page.
+# With no SMOKE_WASM it checks the committed docs/mere-ruby.wasm, the module
+# the published page loads; that one changes only when docs/build.sh rebuilds
+# it (and runs this on the result), so a change the page's module has to
+# reflect is followed by a rebuild. CI's wasm-build job runs it twice: on a
+# module emitted from the checked-out source, and on the committed one.
 set -eu
 root="$(cd "$(dirname "$0")/.." && pwd)"
 # A module does not instantiate at all if one import is missing a stub --
