@@ -19,10 +19,14 @@ module Psych
     UTF16BE = 3
     Mark = Struct.new(:index, :line, :column)
     ESCAPES = {'0' => "\0", 'a' => "\a", 'b' => "\b", 't' => "\t", 'n' => "\n", 'v' => "\v", 'f' => "\f", 'r' => "\r", 'e' => "\e", ' ' => ' ', '"' => '"', '/' => '/', '\\' => '\\', 'N' => "\u0085", '_' => "\u00a0", 'L' => "\u2028", 'P' => "\u2029"}.freeze
-    PLAIN_BREAKS = [':', "\r", "\n", '#'].freeze
-    FLOW_BREAKS = [':', "\r", "\n", '#', ',', '[', ']', '{', '}'].freeze
-    SINGLE_BREAKS = ["'", "\n"].freeze
-    DOUBLE_BREAKS = ['"', '\\', "\n"].freeze
+    # The scanner searches binary byte windows. Binary delimiters avoid
+    # rescanning each window to negotiate UTF-8 against ASCII-8BIT.
+    LINE_BREAK = "\n".b.freeze
+    PLAIN_BREAKS = [':'.b.freeze, "\r".b.freeze, LINE_BREAK, '#'.b.freeze].freeze
+    FLOW_BREAKS = [':'.b.freeze, "\r".b.freeze, LINE_BREAK, '#'.b.freeze,
+                   ','.b.freeze, '['.b.freeze, ']'.b.freeze, '{'.b.freeze, '}'.b.freeze].freeze
+    SINGLE_BREAKS = ["'".b.freeze, LINE_BREAK].freeze
+    DOUBLE_BREAKS = ['"'.b.freeze, '\\'.b.freeze, LINE_BREAK].freeze
     # The scanner reads BYTES (Integers): the syntax of YAML is ASCII, and a
     # one-byte String per character read was most of what a load made -- about
     # 110 Strings a row of activerecord's citations fixture, 6 of them kept.
@@ -38,7 +42,7 @@ module Psych
     OPENERS = [:sequence, :mapping].freeze
     CLOSERS = [:sequence_end, :mapping_end].freeze
     DOCUMENT_MARKS = ['---', '...'].freeze
-    private_constant :ESCAPES, :PLAIN_BREAKS, :FLOW_BREAKS, :SINGLE_BREAKS, :DOUBLE_BREAKS,
+    private_constant :ESCAPES, :LINE_BREAK, :PLAIN_BREAKS, :FLOW_BREAKS, :SINGLE_BREAKS, :DOUBLE_BREAKS,
                      :PUNCTUATION, :INDICATORS, :BYTE_ESCAPES, :HEX_ESCAPES, :DOCUMENT_ENDS,
                      :PROPERTIES, :KEY_KINDS, :OPENERS, :CLOSERS, :DOCUMENT_MARKS
     attr_accessor :handler
@@ -286,7 +290,7 @@ module Psych
         if __blank?(c)
           __advance
         elsif c == 35
-          __skip(__index("\n", @pos) || @length)
+          __skip(__index(LINE_BREAK, @pos) || @length)
         else
           break
         end
@@ -327,7 +331,7 @@ module Psych
       end
       if @column == 0 && c == 37
         from = @pos
-        __skip(__index("\n", @pos) || @length)
+        __skip(__index(LINE_BREAK, @pos) || @length)
         return [:directive, __slice(from, @pos - from).force_encoding('UTF-8'), start, __at, nil]
       end
       if @column == 0 && (c == 45 || c == 46)
@@ -469,7 +473,7 @@ module Psych
           break if !blank && (width < indent || width <= (@block_indent || -1))
           width.times { __advance }
           body_start = @pos
-          __skip(__index("\n", @pos) || @length)
+          __skip(__index(LINE_BREAK, @pos) || @length)
           body_end = @pos
           body_end -= 1 if body_end > body_start && __byte(body_end - 1) == 13 && __byte(body_end) == 10
           body = __slice(body_start, body_end - body_start).force_encoding('UTF-8')
