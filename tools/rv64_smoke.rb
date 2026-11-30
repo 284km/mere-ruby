@@ -30,16 +30,28 @@ rescue Errno::EINVAL => e
 end
 # => Errno::EINVAL
 # A child's standard three are blocking, as ruby makes them before exec. The
-# emulator's host can set O_NONBLOCK but not clear it, so a spawn that hands
-# the child a descriptor this process made non-blocking (an IO.pipe end) is
-# refused -- the child would otherwise stop at the first full pipe -- while
-# one that redirects no such descriptor runs.
-p system("true")
+# emulator's host can set O_NONBLOCK but can neither clear nor read it, so only
+# a descriptor this process opened and never made non-blocking is known to be
+# clear: a spawn handing the child anything else -- an IO.pipe end (which this
+# process made non-blocking) or its own inherited stdio (whose flag the parent
+# may have set) -- is refused, since the child would otherwise stop at the
+# first full pipe. tools/rv64_smoke.sh also runs this file with the emulator's
+# own stdout non-blocking.
+null_in = File.open(File::NULL)
+null_out = File.open(File::NULL, "w")
+p system("true", in: null_in, out: null_out, err: null_out)
 # => true
 r, w = IO.pipe
 begin
-  Process.wait(spawn("true", out: w))
+  Process.wait(spawn("true", in: null_in, out: w, err: null_out))
   p :spawned_with_a_nonblocking_stdout
+rescue NotImplementedError => e
+  p e.class
+end
+# => NotImplementedError
+begin
+  system("true")
+  p :spawned_with_inherited_stdio
 rescue NotImplementedError => e
   p e.class
 end

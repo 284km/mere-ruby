@@ -190,12 +190,17 @@ no PC_* constants). The process CPU clock is absent (see the GC section).
 
 A child's standard three are made blocking before it starts, as ruby makes
 them before exec. The emulator's host can set O_NONBLOCK (IO.pipe sets it on
-both ends) but has no way to clear it, so a spawn or system that hands the
-child a descriptor this process made non-blocking -- `spawn(cmd, out: w)` with
-`r, w = IO.pipe` -- raises NotImplementedError ("mr_fd_clear_nonblock()
-function is unimplemented on this machine") instead of starting a child whose
-output would stop at the first full pipe. One that hands it no such descriptor
-runs, and so do IO.popen and backticks.
+both ends) but can neither clear it nor read it, so only a descriptor this
+process opened and never made non-blocking is known to be clear. A spawn,
+system or IO.popen that would hand the child any other one raises
+NotImplementedError ("mr_fd_clear_nonblock() function is unimplemented on this
+machine") instead of starting a child whose output could stop at the first
+full pipe: an IO.pipe end (`spawn(cmd, out: w)`), and also this process's own
+inherited stdio, which the parent may have made non-blocking -- so a plain
+`system("cmd")` is refused there. One whose standard three are all redirected
+to files this process opened runs (`system(cmd, in: File.open(File::NULL),
+out: f, err: f)`, with `f` a File opened for writing). Backticks do not clear the child's descriptors on any
+platform here and run as they do natively.
 
 What the startup, every collection, the exit and every write ask -- getpid,
 the signal setup, the rlimit table, the CPU clock, NKF's cleanup, the errno of

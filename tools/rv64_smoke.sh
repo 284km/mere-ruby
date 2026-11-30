@@ -5,7 +5,8 @@
 #
 # The tree is tools/nothreads_tree.sh --coro's (real Fibers; no mere.toml,
 # whose stack request the RISC-V backend refuses). Compiling is most of the
-# cost (about a minute, 2-3.5 GB); the program itself takes about 20 seconds.
+# cost (about a minute, 2-3.5 GB); the program runs twice, about 20 seconds
+# each: as started, and with the emulator's stdout non-blocking.
 # It fails on a compile error, on output other than the `# =>` lines of
 # tools/rv64_smoke.rb, on anything written to stderr, and on a non-zero exit.
 # RAM is the emulated machine's memory in MB.
@@ -39,5 +40,15 @@ ok=1
 diff -u "$tmp/want.txt" "$tmp/got.txt" || ok=0
 [ "$rc" -eq 0 ] || { echo "rv64_smoke: exit status $rc"; ok=0; }
 [ -s "$tmp/stderr.txt" ] && { echo "rv64_smoke: stderr:"; cat "$tmp/stderr.txt"; ok=0; }
+# ...and again with the emulator's own stdout non-blocking, as a parent can
+# hand it: a child inheriting it must still be refused, not started with it
+rc=0
+( cd "$tmp" && perl -MFcntl -e 'my $f = fcntl(STDOUT, F_GETFL, 0) or die "F_GETFL: $!";
+    fcntl(STDOUT, F_SETFL, $f | O_NONBLOCK) or die "F_SETFL: $!"; alarm shift; exec @ARGV' \
+    300 ./rvrun64 "$RAM" -- smoke.rb ) > "$tmp/raw2.txt" 2> "$tmp/stderr2.txt" || rc=$?
+grep -a -v '^rvrun: ' "$tmp/raw2.txt" > "$tmp/got2.txt" || true
+diff -u "$tmp/want.txt" "$tmp/got2.txt" || ok=0
+[ "$rc" -eq 0 ] || { echo "rv64_smoke: exit status $rc with a non-blocking stdout"; ok=0; }
+[ -s "$tmp/stderr2.txt" ] && { echo "rv64_smoke: stderr with a non-blocking stdout:"; cat "$tmp/stderr2.txt"; ok=0; }
 [ "$ok" -eq 1 ] || exit 1
 echo "rv64_smoke: ok"
