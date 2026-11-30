@@ -1,15 +1,21 @@
 # Ripper accepted call headers before missing end
 
-Runtime4917890da5ac67c1ad733912855204808bcebc17; main baseline9d1c0f32; compiler9dec2ff6; mgz661a01d8.
-Reference tools/ref_ruby.sh, Ruby4.0.10 revisiona704b7cd95, Prism1.8.2,zero extras.
-Effective unset GEM paths:46default+38exact bundled specs; isolated installer audit:46default only.
+Runtime f55995a0140a5aa9c15611235a93f6dc1c6cf34b; main baseline 9d1c0f32; compiler 9dec2ff6; mgz 661a01d8.
+Reference tools/ref_ruby.sh, Ruby 4.0.10 revision a704b7cd95, Prism 1.8.2, zero extras.
+Effective unset GEM paths:46 default + 38 exact bundled specs; isolated installer audit: 46 default only.
 
 An incomplete do/end parse now emits accepted call/header events before reporting errors.
 Only the supported missing-block error family is walked; invalid parents are not finished.
 Traversal uses ordinary recursive methods; callback error? stays false during the accepted
 prefix, and the active parser rejects recursive entry without clearing the outer guard.
-Corpus1026 covers command/fcall/receiver headers, opaque callback returns, body/prefix and
-nested missing blocks, valid/invalid controls and repeated rescued reentry attempts.
+Corpus 1026 covers command/fcall/receiver headers, opaque callback returns,
+nested missing blocks, valid/invalid prefix/body controls and repeated rescued reentry.
+Major #4736736761: reject recovery for unsupported closed command/do-block arguments
+before visiting the prefix. Its negative suffix and parenthesized-inner control pass
+in all 8 native engine/index/GC configurations.
+The 56-source matrix reports 55 matches and one pre-existing difference on each hosted
+Prism version (1.8 / 2.1) and on all 8 native configurations, with no new regression,
+false render or exception. Full invalid-source parity is not claimed.
 A bare argument-less fcall waits for its block, matching the Ruby grammar; its callback is not emitted early. Prism2 recovery nodes are not visited directly, and no MissingNode constant is required.
 
 1040/1040 corpus programs match ruby, with the hash index ON and OFF
@@ -47,16 +53,16 @@ test_scanner_events after-vm: {'state': 'COMPLETE', 'summary': {'tests': 64, 'as
 
 Parse cost and large AS JSON RSS are measured in three alternating pairs per engine.
 Valid and missing-end parse costs are reported separately; error recovery performs new work.
-Normal GC,seed12345,jobs2,600seconds/2GiB per family; fresh native gems by each exact binary.
-AS JSON encoding:158 MATCH,zero other categories,all sides COMPLETE in all12 observations.
-evaluator RSS KiB before [1562624, 1521232, 1605952]; after [1478944, 1564080, 1566352].
-Medians 1562624 to 1564080; +0.09percent. Ranges and variation remain explicit.
-vm RSS KiB before [1277632, 1239648, 1306736]; after [1357952, 1258720, 1311088].
-Medians 1277632 to 1311088; +2.62percent. Ranges and variation remain explicit.
-valid evaluator net instructions/parse incl.loop+GC: 578115486.56 to 577762497.62 (-0.06percent).
-valid vm net instructions/parse incl.loop+GC: 578451429.19 to 578366563.56 (-0.01percent).
-missing_end evaluator net instructions/parse incl.loop+GC: 465190294.56 to 1210179167.62 (+160.15percent).
-missing_end vm net instructions/parse incl.loop+GC: 466167602.81 to 1211793309.94 (+159.95percent).
+Normal GC, seed 12345, jobs 2, 600 seconds / 2 GiB per family; fresh native gems by each exact binary.
+AS JSON encoding: 158 MATCH, zero other categories, all sides COMPLETE in all 12 observations.
+evaluator RSS KiB before [1503872, 1586272, 1613408]; after [1626368, 1447872, 1608944].
+Medians 1586272 to 1608944; +1.43 percent. Ranges and variation remain explicit.
+vm RSS KiB before [1268352, 1286928, 1274624]; after [1249344, 1264624, 1287072].
+Medians 1274624 to 1264624; -0.78 percent. Ranges and variation remain explicit.
+valid evaluator net instructions/parse incl.loop+GC: 579551264.56 to 580440964.06 (+0.15 percent).
+valid vm net instructions/parse incl.loop+GC: 578163650.06 to 580479593.62 (+0.40 percent).
+missing_end evaluator net instructions/parse incl.loop+GC: 467715001.44 to 1229015014.38 (+162.77 percent).
+missing_end vm net instructions/parse incl.loop+GC: 469290211.25 to 1225119710.94 (+161.06 percent).
 
 No default/reference gem installation was modified. No framework assertion or exclusion changed.
 Exact-head automated review and owner merge are required.
