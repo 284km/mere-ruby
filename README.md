@@ -69,8 +69,8 @@ Divergences understood and deliberately left are in
 code are listed in [unittest/README.md](unittest/README.md#known-noise-results-that-move-without-the-change).
 
 Use the [pinned Mere compiler source](https://github.com/merelang/mere/tree/72bb0d0980f22c067c323695815c15bc20331898)
-for native builds: it is the `MERE_REF` CI builds with, and `mere.toml`
-asks for Mere 0.1.733 or later. Anonymous Class/Module metadata collection requires its
+for native builds: it is the `MERE_REF` CI builds with (Mere 0.1.733), and
+`mere.toml` asks for Mere 0.1.731 or later, the oldest the source builds on. Anonymous Class/Module metadata collection requires its
 candidate string-root scanning and bounded-word string Map hashing.
 `tools/build.sh` requires native cache trimming and verifies the compiler’s
 default 64-region cache with zeroed reuse. Native `openssl` needs OpenSSL 3
