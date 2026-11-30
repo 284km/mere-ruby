@@ -4,7 +4,17 @@ count = Integer(ARGV.fetch(1, '10000'))
 seed = ARGV.find { |arg| arg.start_with?('--seed=') }
 srand(seed ? Integer(seed.split('=', 2).last) : 1)
 sum = 0
-if mode == 'large_filter'
+if mode.start_with?('immutable_')
+  source = {[:drop] => nil}
+  size = mode.end_with?('16k') ? 16000 : 4000
+  size.times { |i| source[i] = i }
+  result = mode.include?('compact') ? source.compact : source.select { |key, value| !value.nil? }
+  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  count.times { sum += result[size - 1] }
+  elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+  raise 'derived entries changed' unless result.size == size && sum == (size - 1) * count
+  STDERR.puts "lookup_seconds=#{elapsed}" if ENV['HASH_ENTRY_LOOKUP_TIME']
+elsif mode == 'large_filter'
   source = {}
   2000.times { |i| source[[i]] = i }
   count.times do

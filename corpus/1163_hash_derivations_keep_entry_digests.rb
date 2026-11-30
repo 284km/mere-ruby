@@ -1,8 +1,17 @@
 seed = ARGV.find { |arg| arg.start_with?('--seed=') }
 srand(seed ? Integer(seed.split('=', 2).last) : 1)
+# Ruby AR tables retain only an eight-bit hint. A changed key can hit by
+# chance even with srand fixed; promote to ST before mutations, as in 1139.
+# Deleting the padding keeps ST storage without affecting printed entries.
+def stable_hash1163(hash)
+  pads = 9.times.map { |i| "__entry_digest_pad_#{i}".to_sym }
+  pads.each { |key| hash[key] = 0 }
+  pads.each { |key| hash.delete(key) }
+  hash
+end
 def mutable_hash
   key = [:before]
-  hash = {key => 1, :remove => nil}
+  hash = stable_hash1163({key => 1, :remove => nil})
   key[0] = :after
   [key, hash]
 end
@@ -40,7 +49,7 @@ key, hash = mutable_hash
 show_hash(:select_all, key, hash.select { true })
 
 key = [:before]
-hash = {key => :old}
+hash = stable_hash1163({key => :old})
 key[0] = :middle
 hash[key] = :new
 key[0] = :after
@@ -68,7 +77,7 @@ end
 # Identical key objects and values still identify different stored entries.
 # Selection must follow the original position, not search for the first key.
 key = [:before]
-hash = {key => :same}
+hash = stable_hash1163({key => :same})
 key[0] = :middle
 hash[key] = :same
 [1, 2].each do |which|
@@ -78,7 +87,7 @@ hash[key] = :same
 end
 
 key = [:before]
-hash = {key => 1, :tail => 2}
+hash = stable_hash1163({key => 1, :tail => 2})
 result = hash.select do |k, value|
   key[0] = :after
   GC.start
@@ -91,7 +100,7 @@ show_hash(:collected_transform, key, hash)
 
 # An incoming mutable key gets a new stored digest when it is inserted.
 key = [:before]
-hash = {}
+hash = stable_hash1163({:tail => 0})
 hash.merge!({key => :inserted})
 key[0] = :after
 show_hash(:mutation_after_update, key, hash)
@@ -113,7 +122,7 @@ class HistoricalDefaultHash < Hash
   def default(key) = [:missing, key]
 end
 key = [:before]
-hash = HistoricalDefaultHash.new
+hash = stable_hash1163(HistoricalDefaultHash.new)
 hash[key] = 1
 key[0] = :after
 p [:default_override, hash.values_at(key, :absent)]
@@ -121,7 +130,7 @@ p [:retained_values_at, Hash.instance_method(:values_at).bind(hash).call(key)]
 
 class HistoricalStringKey < String; end
 key = HistoricalStringKey.new('before')
-hash = {key => :value}
+hash = stable_hash1163({key => :value})
 p [:string_key_identity, hash.keys.first.equal?(key)]
 key.replace('after')
 result = hash.select { true }
@@ -134,3 +143,44 @@ mixed = {[:mutable] => :array, 'SOEXT' => :extension, :symbol => :value}
 p [:mixed_values_at, mixed.values_at('SOEXT', :symbol, [:mutable], 'absent')]
 require 'rbconfig'
 p [:rbconfig_suffix, RbConfig::CONFIG.values_at('SOEXT', 'DLEXT')]
+
+# Keep genuine singleton source coverage without process-random AR misses:
+# restore the original key before querying its original saved digest.
+[:select, :reject, :compact, :transform_values, :merge].each do |method|
+  key = [:before]
+  source = {key => 1}
+  key[0] = :after
+  result = case method
+           when :select then source.select { GC.start; true }
+           when :reject then source.reject { GC.start; false }
+           when :compact then source.compact
+           when :transform_values then source.transform_values { |value| GC.start; value + 1 }
+           else source.merge({})
+           end
+  key[0] = :before
+  p [:small_restored_key, method, result[key], result.key?(key), result.size]
+end
+
+# Removing the last mutable entry still leaves a useful ordinary index.
+source = {[:drop] => nil}
+64.times { |i| source[i] = i }
+[:select, :compact].each do |method|
+  result = method == :select ? source.select { |key, value| !value.nil? } : source.compact
+  sum = 0
+  200.times { sum += result[63] }
+  p [:immutable_result, method, result.size, sum]
+end
+
+[:delete_if, :reject!, :select!, :keep_if, :compact!, :transform_values!].each do |method|
+  key = [:before]
+  source = {key => 1}
+  key[0] = :after
+  case method
+  when :delete_if, :reject! then source.public_send(method) { GC.start; false }
+  when :select!, :keep_if then source.public_send(method) { GC.start; true }
+  when :compact! then source.compact!
+  else source.transform_values! { |value| GC.start; value + 1 }
+  end
+  key[0] = :before
+  p [:small_mutator_restored, method, source[key], source.key?(key), source.size]
+end
