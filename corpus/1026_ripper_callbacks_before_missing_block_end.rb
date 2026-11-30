@@ -61,14 +61,22 @@ class ReenterPrefix1026 < Ripper::SexpBuilder
   def initialize(source)
     super(source)
     @reentries = []
+    @testing_reentry = false
   end
   def on_command(*arguments)
-    2.times do
-      begin
-        parse
-      rescue ArgumentError => error
-        @reentries << error.message
+    return super if @testing_reentry
+    @testing_reentry = true
+    begin
+      2.times do
+        begin
+          parse
+          @reentries << :entered
+        rescue ArgumentError => error
+          @reentries << error.message
+        end
       end
+    ensure
+      @testing_reentry = false
     end
     super
   end
