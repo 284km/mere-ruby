@@ -78,8 +78,3 @@ observe1165(:visibility_override) do
   end
 end
 
-require 'ostruct'
-observe1165(:ostruct_load) do
-  item = OpenStruct.new(answer: 42)
-  [item.answer, item.to_h, item.respond_to?(:block_given!, true)]
-end
