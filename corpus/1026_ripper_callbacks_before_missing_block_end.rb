@@ -11,6 +11,10 @@ class PrefixCommands1026 < Ripper::SexpBuilder
     @commands << name[1]
     super
   end
+  def on_fcall(name)
+    @commands << [:fcall, name[1]]
+    super
+  end
   def on_command_call(receiver, operator, name, arguments)
     @commands << name[1]
     super
