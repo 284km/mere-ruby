@@ -1007,8 +1007,8 @@ unless defined?(::Ripper)
             node, visited = pending.pop
             children = node.compact_child_nodes
             if visited
-              incomplete[node.node_id] = node.is_a?(MissingNode) ||
-                (node.is_a?(CallNode) && node.block.is_a?(BlockNode) &&
+              incomplete[node.node_id] = node.is_a?(::Prism::MissingNode) ||
+                (node.is_a?(::Prism::CallNode) && node.block.is_a?(::Prism::BlockNode) &&
                   openings.include?(node.block.opening_loc.start_offset)) ||
                 children.any? { |child| incomplete[child.node_id] }
             else
@@ -1026,7 +1026,7 @@ unless defined?(::Ripper)
 
         def __parse_incomplete_prefix_node(node, cutoff, openings, incomplete)
           return unless node && node.location.start_offset < cutoff
-          if node.is_a?(CallNode) && node.block.is_a?(BlockNode) &&
+          if node.is_a?(::Prism::CallNode) && node.block.is_a?(::Prism::BlockNode) &&
               openings.include?(node.block.opening_loc.start_offset)
             # A bare fcall is reduced only after its block. Explicit
             # arguments, parentheses or a receiver reduce a header first.
