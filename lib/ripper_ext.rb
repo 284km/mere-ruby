@@ -1028,7 +1028,11 @@ unless defined?(::Ripper)
           return unless node && node.location.start_offset < cutoff
           if node.is_a?(CallNode) && node.block.is_a?(BlockNode) &&
               openings.include?(node.block.opening_loc.start_offset)
-            visit(node.copy(block: nil))
+            # A bare fcall is reduced only after its block. Explicit
+            # arguments, parentheses or a receiver reduce a header first.
+            unless node.receiver.nil? && node.arguments.nil? && node.opening_loc.nil?
+              visit(node.copy(block: nil))
+            end
             visit(node.block.parameters)
             __parse_incomplete_prefix_node(node.block.body, cutoff, openings, incomplete)
           elsif node.location.end_offset <= cutoff && !incomplete[node.node_id]

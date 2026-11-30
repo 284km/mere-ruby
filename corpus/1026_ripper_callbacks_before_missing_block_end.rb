@@ -23,6 +23,11 @@ class PrefixCommands1026 < Ripper::SexpBuilder
     @header_errors << error?
     super
   end
+  def on_call(receiver, operator, name)
+    @commands << [:call, name[1]]
+    @header_errors << error?
+    super
+  end
   def on_parse_error(message)
     @before_error ||= @commands.dup
     super
@@ -35,6 +40,9 @@ class OpaqueCommands1026 < PrefixCommands1026
   end
 end
 sources1026 = [
+  "render do\n",
+  "target.render do\n",
+  "target.render() do\n",
   "render layout: 'messages/layout' do\n",
   "before 1; render layout: 'x' do |value|\n",
   "_buf.safe_append=(render layout: 'messages/layout' do );",
