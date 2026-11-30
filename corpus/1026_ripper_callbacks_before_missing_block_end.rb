@@ -94,3 +94,16 @@ end
   parser.parse
   p parser.reentries
 end
+
+# Prism2 removed MissingNode from its Ruby node classes. An incomplete call
+# header with no missing child must still work with that public class absent.
+require "prism"
+missing1026 = Prism.const_get(:MissingNode) if Prism.const_defined?(:MissingNode, false)
+begin
+  Prism.send(:remove_const, :MissingNode) if missing1026
+  parser = PrefixCommands1026.new("render layout: 'messages/layout' do\n")
+  parser.parse
+  p [:without_missing_class, parser.error?, parser.before_error, parser.header_errors]
+ensure
+  Prism.const_set(:MissingNode, missing1026) if missing1026
+end

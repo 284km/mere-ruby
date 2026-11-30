@@ -1007,7 +1007,7 @@ unless defined?(::Ripper)
             node, visited = pending.pop
             children = node.compact_child_nodes
             if visited
-              incomplete[node.node_id] = node.is_a?(::Prism::MissingNode) ||
+              incomplete[node.node_id] = node.type == :missing_node ||
                 (node.is_a?(::Prism::CallNode) && node.block.is_a?(::Prism::BlockNode) &&
                   openings.include?(node.block.opening_loc.start_offset)) ||
                 children.any? { |child| incomplete[child.node_id] }
