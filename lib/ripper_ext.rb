@@ -1013,6 +1013,18 @@ unless defined?(::Ripper)
                   openings.include?(node.block.opening_loc.start_offset)) ||
                 children.any? { |child| incomplete[child.node_id] }
             else
+              # parse.y rejects a command's do/end block directly inside
+              # a parenthesized argument list. Prism1 can accept that call
+              # and report only a later missing end. Do not recover a
+              # suffix after this earlier, unsupported rejection boundary.
+              if node.is_a?(::Prism::CallNode) && node.opening_loc &&
+                  !node.attribute_write? && node.arguments
+                return if node.arguments.arguments.any? do |argument|
+                  argument.is_a?(::Prism::CallNode) && !argument.opening_loc && argument.arguments &&
+                    argument.block.is_a?(::Prism::BlockNode) && argument.block.opening_loc.slice == "do" &&
+                    argument.block.closing_loc&.slice == "end"
+                end
+              end
               pending << [node, true]
               children.reverse_each { |child| pending << [child, false] }
             end

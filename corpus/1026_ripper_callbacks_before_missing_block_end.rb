@@ -107,3 +107,12 @@ begin
 ensure
   Prism.const_set(:MissingNode, missing1026) if missing1026
 end
+
+# Ripper rejects a command-with-block argument before a later render.
+# Parenthesizing the inner arguments makes the later callback accepted.
+["outer 1 do; wrapper(inner 1 do; end) do\nend; render 'phantom'",
+ "outer 1 do; wrapper(inner(1) do; end) do\nend; render 'phantom'"].each do |source|
+  parser = PrefixCommands1026.new(source)
+  parser.parse
+  p [:rejected_argument_suffix, parser.commands.select { |name| name == "render" }]
+end
