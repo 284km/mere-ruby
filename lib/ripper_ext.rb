@@ -943,6 +943,7 @@ unless defined?(::Ripper)
               []
             end
             ignored_index = 0
+            __parse_incomplete_block_prefix unless walk
             __parse_parameter_prefix if result.errors.first&.type == :parameter_order
             result.errors.each do |error|
               location = error.location
@@ -983,6 +984,50 @@ unless defined?(::Ripper)
         private_constant :PARSE_Y_AT_NODE, :PARSE_Y_WALKS
 
         private
+
+        # A missing do/end still reduces the call before its block. Prism
+        # recovers that header, but walking the whole recovered tree would
+        # also finish parents and statements after the original error.
+        # Visit only complete subtrees and the missing block's call header;
+        # leave the rejected parse's nil result and diagnostics to #parse.
+        def __parse_incomplete_block_prefix
+          errors = result.errors
+          return unless errors.all? { |error| [:block_term_end, :unexpected_token_close_context].include?(error.type) }
+          openings = errors.filter_map { |error| error.location.start_offset if error.type == :block_term_end }
+          return if openings.empty?
+          cutoff = errors.filter_map { |error| error.location.start_offset if error.type == :unexpected_token_close_context }.min
+          return unless cutoff
+
+          incomplete = {}
+          pending = [[result.value, false]]
+          until pending.empty?
+            node, visited = pending.pop
+            children = node.compact_child_nodes
+            if visited
+              incomplete[node.node_id] = node.is_a?(MissingNode) ||
+                (node.is_a?(CallNode) && node.block.is_a?(BlockNode) &&
+                  openings.include?(node.block.opening_loc.start_offset)) ||
+                children.any? { |child| incomplete[child.node_id] }
+            else
+              pending << [node, true]
+              children.reverse_each { |child| pending << [child, false] }
+            end
+          end
+          prefix = lambda do |node|
+            next unless node && node.location.start_offset < cutoff
+            if node.is_a?(CallNode) && node.block.is_a?(BlockNode) &&
+                openings.include?(node.block.opening_loc.start_offset)
+              visit(node.copy(block: nil))
+              visit(node.block.parameters)
+              prefix.call(node.block.body)
+            elsif node.location.end_offset <= cutoff && !incomplete[node.node_id]
+              visit(node)
+            else
+              node.compact_child_nodes.each { |child| prefix.call(child) }
+            end
+          end
+          prefix.call(result.value)
+        end
 
         # (one error, dispatched as parse.y reports it)
         def __parse_y_error(error, location)
