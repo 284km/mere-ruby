@@ -1,22 +1,26 @@
 # Missing block terminators still expose the accepted call prefix to Ripper.
 require "ripper"
 class PrefixCommands1026 < Ripper::SexpBuilder
-  attr_reader :commands, :before_error
+  attr_reader :commands, :before_error, :header_errors
   def initialize(source)
     super(source)
     @commands = []
+    @header_errors = []
     @before_error = nil
   end
   def on_command(name, arguments)
     @commands << name[1]
+    @header_errors << error?
     super
   end
   def on_fcall(name)
     @commands << [:fcall, name[1]]
+    @header_errors << error?
     super
   end
   def on_command_call(receiver, operator, name, arguments)
     @commands << name[1]
+    @header_errors << error?
     super
   end
   def on_parse_error(message)
@@ -46,6 +50,31 @@ sources1026 = [
   sources1026.each_with_index do |source, index|
     parser = type.new(source)
     parser.parse
-    p [type.name, index, parser.error?, parser.before_error || parser.commands]
+    p [type.name, index, parser.error?, parser.before_error || parser.commands, parser.header_errors]
   end
+end
+
+# A callback cannot re-enter its active parser, and rescuing that error does
+# not clear the outer parser's active state before a second attempted entry.
+class ReenterPrefix1026 < Ripper::SexpBuilder
+  attr_reader :reentries
+  def initialize(source)
+    super(source)
+    @reentries = []
+  end
+  def on_command(*arguments)
+    2.times do
+      begin
+        parse
+      rescue ArgumentError => error
+        @reentries << error.message
+      end
+    end
+    super
+  end
+end
+["render 1 do\n", "render 1"].each do |source|
+  parser = ReenterPrefix1026.new(source)
+  parser.parse
+  p parser.reentries
 end

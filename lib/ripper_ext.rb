@@ -96,16 +96,19 @@ unless defined?(::Ripper)
     end
 
     def error?
-      @__regexp_error || result.failure?
+      @__regexp_error || (!@__accepted_prefix && result.failure?)
     end
 
     alias __translation_parse parse
     def parse
+      raise ArgumentError, "Ripper#parse is not reentrant" if @__parsing
       @__parsing = true
-      __yydebug_trace if @yydebug && @debug_output
-      __translation_parse
-    ensure
-      @__parsing = false
+      begin
+        __yydebug_trace if @yydebug && @debug_output
+        __translation_parse
+      ensure
+        @__parsing = false
+      end
     end
 
     # The C core's yydebug is bison's trace on debug_output: one "Next token
@@ -1013,7 +1016,12 @@ unless defined?(::Ripper)
               children.reverse_each { |child| pending << [child, false] }
             end
           end
-          __parse_incomplete_prefix_node(result.value, cutoff, openings, incomplete)
+          @__accepted_prefix = true
+          begin
+            __parse_incomplete_prefix_node(result.value, cutoff, openings, incomplete)
+          ensure
+            @__accepted_prefix = false
+          end
         end
 
         def __parse_incomplete_prefix_node(node, cutoff, openings, incomplete)
