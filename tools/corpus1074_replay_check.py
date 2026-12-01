@@ -12,7 +12,7 @@ EXPECTED = 'true\n1000\nMark1074\n3\n[1]\n1001\n[1, :thrown]\n42\n'
 
 
 class ReplayAcceptance(unittest.TestCase):
-    def replay(self, before=EXPECTED, after=EXPECTED, alter_input=False, after_stderr=""):
+    def replay(self, before=EXPECTED, after=EXPECTED, alter_input=False, after_stderr="", engine="both"):
         with tempfile.TemporaryDirectory(prefix='corpus1074-', dir='/tmp') as directory:
             directory = Path(directory)
             for name, text in [('before', before), ('after', after)]:
@@ -29,7 +29,7 @@ class ReplayAcceptance(unittest.TestCase):
                 [sys.executable, str(ROOT / 'tools/corpus1074_replay.py'),
                  '--before', str(directory / 'before'), '--after', str(directory / 'after'),
                  '--reference', str(reference), '--output', str(output),
-                 '--before-runs', '1', '--after-runs', '1'],
+                 '--before-runs', '1', '--after-runs', '1', '--engine', engine],
                 capture_output=True, text=True, timeout=30)
             summary = output / 'summary.json'
             return result.returncode, json.loads(summary.read_text()) if summary.exists() else None
@@ -58,6 +58,13 @@ class ReplayAcceptance(unittest.TestCase):
         status, summary = self.replay(after_stderr="unexpected diagnostic\n")
         self.assertEqual(status, 1)
         self.assertFalse(summary["accepted"])
+
+    def test_engine_shard_has_complete_counts_for_only_that_engine(self):
+        status, summary = self.replay(engine="vm")
+        self.assertEqual(status, 0)
+        self.assertEqual(summary["engines"], ["vm"])
+        self.assertEqual(len(summary["modes"]), 4)
+        self.assertTrue(all(m["engine"] == "vm" and m["runs"] == 1 for m in summary["modes"]))
 
     def test_changed_corpus_input_is_refused(self):
         status, summary = self.replay(alter_input=True)

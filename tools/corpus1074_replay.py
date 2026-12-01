@@ -24,7 +24,9 @@ def main():
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--before-runs', type=int, default=100)
     parser.add_argument('--after-runs', type=int, default=200)
+    parser.add_argument('--engine', choices=('both', 'evaluator', 'vm'), default='both')
     args = parser.parse_args()
+    engines = ('evaluator', 'vm') if args.engine == 'both' else (args.engine,)
     if min(args.before_runs, args.after_runs) < 1:
         parser.error('both repetition counts must be positive')
     sides = [('before', args.before.resolve(), args.before_runs),
@@ -43,6 +45,10 @@ def main():
             parser.error('both binaries must be ordinary O2 builds')
         builds[label] = dict(binary_sha256=digest(root / 'mere-ruby'),
                              program_sha256=digest(root / CASE))
+    (output / 'builds.json').write_text(json.dumps(dict(
+        builds=builds, engines=engines, machine=platform.machine(),
+        image_os=os.environ.get('ImageOS'), image_version=os.environ.get('ImageVersion')),
+        indent=2) + '\n')
     references = [subprocess.run(
         [str(args.reference.resolve()), '-Eutf-8', str(root / CASE)],
         env=env, capture_output=True, check=True, timeout=30)
@@ -59,7 +65,7 @@ def main():
             for label, root, count in sides:
                 if repetition >= count:
                     continue
-                for engine in ('evaluator', 'vm'):
+                for engine in engines:
                     for index in ('on', 'off'):
                         child = env.copy()
                         if engine == 'vm':
@@ -86,13 +92,13 @@ def main():
                         log.flush()
             if (repetition + 1) % 10 == 0:
                 print(json.dumps(dict(repetitions=repetition + 1, trials=len(rows))), flush=True)
-    summary = dict(builds=builds, machine=platform.machine(),
+    summary = dict(builds=builds, engines=engines, machine=platform.machine(),
                    image_os=os.environ.get('ImageOS'),
                    image_version=os.environ.get('ImageVersion'), modes=[])
     for label, root, count in sides:
         if digest(root / 'mere-ruby') != builds[label]['binary_sha256']:
             raise ValueError('binary changed during replay')
-        for engine in ('evaluator', 'vm'):
+        for engine in engines:
             for index in ('on', 'off'):
                 selected = [r for r in rows if (r['side'], r['engine'], r['index'])
                             == (label, engine, index)]
