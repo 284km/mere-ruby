@@ -96,16 +96,19 @@ unless defined?(::Ripper)
     end
 
     def error?
-      @__regexp_error || result.failure?
+      @__regexp_error || (!@__accepted_prefix && result.failure?)
     end
 
     alias __translation_parse parse
     def parse
+      raise ArgumentError, "Ripper#parse is not reentrant" if @__parsing
       @__parsing = true
-      __yydebug_trace if @yydebug && @debug_output
-      __translation_parse
-    ensure
-      @__parsing = false
+      begin
+        __yydebug_trace if @yydebug && @debug_output
+        __translation_parse
+      ensure
+        @__parsing = false
+      end
     end
 
     # The C core's yydebug is bison's trace on debug_output: one "Next token
@@ -943,6 +946,7 @@ unless defined?(::Ripper)
               []
             end
             ignored_index = 0
+            __parse_incomplete_block_prefix unless walk
             __parse_parameter_prefix if result.errors.first&.type == :parameter_order
             result.errors.each do |error|
               location = error.location
@@ -983,6 +987,75 @@ unless defined?(::Ripper)
         private_constant :PARSE_Y_AT_NODE, :PARSE_Y_WALKS
 
         private
+
+        # A missing do/end still reduces the call before its block. Prism
+        # recovers that header, but walking the whole recovered tree would
+        # also finish parents and statements after the original error.
+        # Visit only complete subtrees and the missing block's call header;
+        # leave the rejected parse's nil result and diagnostics to #parse.
+        def __parse_incomplete_block_prefix
+          errors = result.errors
+          return unless errors.all? { |error| [:block_term_end, :unexpected_token_close_context].include?(error.type) }
+          openings = errors.filter_map { |error| error.location.start_offset if error.type == :block_term_end }
+          return if openings.empty?
+          cutoff = errors.filter_map { |error| error.location.start_offset if error.type == :unexpected_token_close_context }.min
+          return unless cutoff
+
+          incomplete = {}
+          pending = [[result.value, false]]
+          until pending.empty?
+            node, visited = pending.pop
+            children = node.compact_child_nodes
+            if visited
+              # Prism1 uses MissingNode; Prism2 uses ErrorRecoveryNode.
+              incomplete[node.node_id] = node.type == :missing_node || node.type == :error_recovery_node ||
+                (node.is_a?(::Prism::CallNode) && node.block.is_a?(::Prism::BlockNode) &&
+                  openings.include?(node.block.opening_loc.start_offset)) ||
+                children.any? { |child| incomplete[child.node_id] }
+            else
+              # parse.y rejects a command's do/end block directly inside
+              # a parenthesized argument list. Prism1 can accept that call
+              # and report only a later missing end. Do not recover a
+              # suffix after this earlier, unsupported rejection boundary.
+              if node.is_a?(::Prism::CallNode) && node.opening_loc &&
+                  !node.attribute_write? && node.arguments
+                return if node.arguments.arguments.any? do |argument|
+                  argument.is_a?(::Prism::CallNode) && !argument.opening_loc && argument.arguments &&
+                    argument.block.is_a?(::Prism::BlockNode) && argument.block.opening_loc.slice == "do" &&
+                    argument.block.closing_loc&.slice == "end"
+                end
+              end
+              pending << [node, true]
+              children.reverse_each { |child| pending << [child, false] }
+            end
+          end
+          @__accepted_prefix = true
+          begin
+            __parse_incomplete_prefix_node(result.value, cutoff, openings, incomplete)
+          ensure
+            @__accepted_prefix = false
+          end
+        end
+
+        def __parse_incomplete_prefix_node(node, cutoff, openings, incomplete)
+          return unless node && node.location.start_offset < cutoff
+          if node.is_a?(::Prism::CallNode) && node.block.is_a?(::Prism::BlockNode) &&
+              openings.include?(node.block.opening_loc.start_offset)
+            # A bare fcall is reduced only after its block. Explicit
+            # arguments, parentheses or a receiver reduce a header first.
+            unless node.receiver.nil? && node.arguments.nil? && node.opening_loc.nil?
+              visit(node.copy(block: nil))
+            end
+            visit(node.block.parameters)
+            __parse_incomplete_prefix_node(node.block.body, cutoff, openings, incomplete)
+          elsif node.location.end_offset <= cutoff && !incomplete[node.node_id]
+            visit(node)
+          else
+            node.compact_child_nodes.each do |child|
+              __parse_incomplete_prefix_node(child, cutoff, openings, incomplete)
+            end
+          end
+        end
 
         # (one error, dispatched as parse.y reports it)
         def __parse_y_error(error, location)
