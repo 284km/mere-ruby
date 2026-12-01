@@ -51,6 +51,33 @@ null_in = File.open(File::NULL)
 null_out = File.open(File::NULL, "w")
 p system("true", in: null_in, out: null_out, err: null_out)
 # => true
+# ...once: the child shares those descriptions from then on and could have
+# made them non-blocking
+begin
+  system("true", in: null_in, out: null_out, err: null_out)
+  p :spawned_with_a_descriptor_a_child_held
+rescue NotImplementedError => e
+  p e.class
+end
+# => NotImplementedError
+# O_NONBLOCK belongs to the open file description that a dup shares: a dup of
+# a blocking descriptor is clear, and stops being so when the flag is set
+# through the original
+require "io/nonblock"
+original = IO.for_fd(IO.sysopen(File::NULL, "w"), "w")
+alias_out = original.dup
+p system("true", in: File.open(File::NULL), out: alias_out, err: File.open(File::NULL, "w"))
+# => true
+original = IO.for_fd(IO.sysopen(File::NULL, "w"), "w")
+alias_out = original.dup
+original.nonblock = true
+begin
+  system("true", in: File.open(File::NULL), out: alias_out, err: File.open(File::NULL, "w"))
+  p :spawned_with_an_alias_made_non_blocking
+rescue NotImplementedError => e
+  p e.class
+end
+# => NotImplementedError
 r, w = IO.pipe
 begin
   Process.wait(spawn("true", in: null_in, out: w, err: null_out))

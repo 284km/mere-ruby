@@ -192,20 +192,26 @@ Errno::EINVAL, as ruby does for a clock it cannot read.
 
 A child's standard three are made blocking before it starts, as ruby makes
 them before exec. The emulator's host can set O_NONBLOCK (IO.pipe sets it on
-both ends) but can neither clear it nor read it, so only a descriptor this
-process opened and never made non-blocking is known to be clear. A spawn,
-system or IO.popen that would hand the child any other one raises
-NotImplementedError ("mr_fd_clear_nonblock() function is unimplemented on this
-machine") instead of starting a child whose output could stop at the first
-full pipe: an IO.pipe end (`spawn(cmd, out: w)`), and also this process's own
+both ends) but can neither clear it nor read it. The flag belongs to the open
+file description, which dup and dup2 share, so the interpreter tracks it by
+description: a descriptor is known to be clear only if this process opened
+it, the flag was never set through it or any alias of it, and nothing outside
+this process's bookkeeping may hold the description -- not a child it was
+already handed to, not a child that inherits it across exec, not a descriptor
+opened through a path such as /dev/fd/N. A spawn, system or IO.popen that
+would hand the child any other one raises NotImplementedError
+("mr_fd_clear_nonblock() function is unimplemented on this machine") instead
+of starting a child whose output could stop at the first full pipe: an
+IO.pipe end (`spawn(cmd, out: w)`), a dup whose original was made
+non-blocking, a file already given to one child, and also this process's own
 inherited stdio, which the parent may have made non-blocking -- so a plain
 `system("cmd")` is refused there. One whose standard three are all redirected
-to files this process opened runs (`system(cmd, in: File.open(File::NULL),
-out: f, err: f)`, with `f` a File opened for writing). A backtick runs while
-it takes its one-call path, which clears nothing; once the program holds a
-descriptor above 2 that is not kept across exec (any open File or IO.pipe),
-or runs it off the main thread, the backtick spawns instead
-(Process.__bt_async) and is refused like a plain system.
+to fresh files this process opened runs, once (`system(cmd, in:
+File.open(File::NULL), out: f, err: f)`, with `f` a File opened for
+writing). A backtick runs while it takes its one-call path, which clears
+nothing; once the program holds a descriptor above 2 that is not kept across
+exec (any open File or IO.pipe), or runs it off the main thread, the backtick
+spawns instead (Process.__bt_async) and is refused like a plain system.
 
 What the startup, every collection, the exit and every write ask -- getpid,
 the signal setup, the rlimit table, the CPU clock, NKF's cleanup, the errno of
