@@ -24,7 +24,9 @@ variants={'original':original,'after':(root/'corpus/1074_a_landed_return_value_i
  'top_extra_gc':head+''.join(m+'\nGC.start\nx = [1].map(&:to_s)\nGC.start\n' for m in ['r2','r1','r2','r3','r2'])+'GC.start\n'+count+tail}
 for k,s in list(variants.items()):variants[k+'_count']=s.replace('p last < 1500','p last, last < 1500')
 rows=[]
-base={k:v for k,v in os.environ.items() if not k.startswith('MERE_RUBY_')}
+private=Path(os.environ['RUNNER_TEMP'])/'corpus1074/environment';private.mkdir(parents=True)
+base=dict(PATH=os.environ['PATH'],HOME=str(private),TMPDIR=str(private),LANG='C.UTF-8',LC_ALL='C.UTF-8')
+assert hashlib.sha256((root/'mere-ruby').read_bytes()).hexdigest() == '0c3825b08f8f4ee89cda4245a540a2d9cedbaaea9c676b7bc442418d3024fb85'
 with (out/'trials.jsonl').open('w') as log:
  for name,source in variants.items():
   path=out/(name+'.rb');path.write_text(source)
