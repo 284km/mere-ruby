@@ -11,14 +11,15 @@ class Holder1074
   def go = @b.call(Array.new(1000) { Mark1074.new })
 end
 def r3 = (Holder1074.new { |a| return a }.go; nil)
-last = nil
 %i[r2 r1 r2 r3 r2].each do |m|
   send(m)
   GC.start
   x = [1].map(&:to_s)
   GC.start
-  last = ObjectSpace.each_object(Mark1074).count
 end
+# Count only after the loop: enumerating the payloads at every iteration
+# leaves its own temporary references for a conservative stack scan to find.
+last = ObjectSpace.each_object(Mark1074).count
 # (no more than one returned value's 1,000 objects is kept)
 p last < 1500
 

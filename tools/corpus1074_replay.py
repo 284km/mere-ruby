@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Repeat the unchanged landed-flow lifetime corpus case on two O2 builds."""
+"""Repeat historical and observation-isolated lifetime cases on the same O2 binary."""
 import argparse
 import hashlib
 import json
@@ -10,7 +10,8 @@ import subprocess
 import time
 
 CASE = Path('corpus/1074_a_landed_return_value_is_not_kept.rb')
-CASE_SHA256 = '1370e3b38730e8a1ba600375c4eb1a11698ca8b069196be457ba95add420d6af'
+CASE_SHA256 = dict(before='1370e3b38730e8a1ba600375c4eb1a11698ca8b069196be457ba95add420d6af',
+                   after='633932921ff20efae8b8979e4f18d8f6d4a6e25beb6b430ae1862c340eeb25e9')
 
 
 def digest(path):
@@ -36,16 +37,19 @@ def main():
                TMPDIR=str(private), LANG='C.UTF-8', LC_ALL='C.UTF-8')
     builds = {}
     for label, root, _ in sides:
-        if digest(root / CASE) != CASE_SHA256:
-            parser.error('the original unchanged corpus input is required')
+        if digest(root / CASE) != CASE_SHA256[label]:
+            parser.error('the exact historical and count-after-loop inputs are required')
         if (root / '.build_mode').read_text().strip() != 'O2':
             parser.error('both binaries must be ordinary O2 builds')
         builds[label] = dict(binary_sha256=digest(root / 'mere-ruby'),
                              program_sha256=digest(root / CASE))
-    reference = subprocess.run(
-        [str(args.reference.resolve()), '-Eutf-8', str(sides[0][1] / CASE)],
+    references = [subprocess.run(
+        [str(args.reference.resolve()), '-Eutf-8', str(root / CASE)],
         env=env, capture_output=True, check=True, timeout=30)
-    expected = reference.stdout
+        for _, root, _ in sides]
+    expected = references[0].stdout
+    if any(r.stdout != expected or r.stderr for r in references):
+        raise ValueError('both corpus variants must match the reference')
     if not expected.startswith(b'true\n'):
         raise ValueError('reference did not pass the original lifetime check')
     retained = b'false\n' + expected.split(b'\n', 1)[1]
@@ -73,8 +77,8 @@ def main():
                         row = dict(side=label, repetition=repetition + 1,
                                    engine=engine, index=index, exit=status,
                                    seconds=time.monotonic() - started,
-                                   passed=status == 0 and stdout == expected,
-                                   valid=status == 0 and stdout in (expected, retained),
+                                   passed=status == 0 and stdout == expected and not stderr,
+                                   valid=status == 0 and stdout in (expected, retained) and not stderr,
                                    stdout=stdout.decode(errors='replace'),
                                    stderr=stderr.decode(errors='replace'))
                         rows.append(row)
