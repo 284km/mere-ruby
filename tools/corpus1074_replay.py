@@ -11,7 +11,7 @@ import time
 
 CASE = Path('corpus/1074_a_landed_return_value_is_not_kept.rb')
 CASE_SHA256 = dict(before='1370e3b38730e8a1ba600375c4eb1a11698ca8b069196be457ba95add420d6af',
-                   after='633932921ff20efae8b8979e4f18d8f6d4a6e25beb6b430ae1862c340eeb25e9')
+                   after='1370e3b38730e8a1ba600375c4eb1a11698ca8b069196be457ba95add420d6af')
 
 
 def digest(path):

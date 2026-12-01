@@ -26,7 +26,7 @@ for k,s in list(variants.items()):variants[k+'_count']=s.replace('p last < 1500'
 rows=[]
 private=Path(os.environ['RUNNER_TEMP'])/'corpus1074/environment';private.mkdir(parents=True)
 base=dict(PATH=os.environ['PATH'],HOME=str(private),TMPDIR=str(private),LANG='C.UTF-8',LC_ALL='C.UTF-8')
-assert hashlib.sha256((root/'mere-ruby').read_bytes()).hexdigest() == '0c3825b08f8f4ee89cda4245a540a2d9cedbaaea9c676b7bc442418d3024fb85'
+assert hashlib.sha256((root/'before/mere-ruby').read_bytes()).hexdigest() == '0c3825b08f8f4ee89cda4245a540a2d9cedbaaea9c676b7bc442418d3024fb85'
 with (out/'trials.jsonl').open('w') as log:
  for name,source in variants.items():
   path=out/(name+'.rb');path.write_text(source)

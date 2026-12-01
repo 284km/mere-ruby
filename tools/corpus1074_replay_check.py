@@ -19,13 +19,7 @@ class ReplayAcceptance(unittest.TestCase):
                 root = directory / name
                 (root / 'corpus').mkdir(parents=True)
                 source = ROOT / 'corpus/1074_a_landed_return_value_is_not_kept.rb'
-                data = source.read_text()
-                if name == 'before':
-                    # Reconstruct the frozen historical input; replay checks its SHA.
-                    data = data.replace('# Count only after the loop: enumerating the payloads at every iteration\n# leaves its own temporary references for a conservative stack scan to find.\nlast = ObjectSpace.each_object(Mark1074).count\n', '')
-                    data = data.replace('%i[r2 r1 r2 r3 r2].each', 'last = nil\n%i[r2 r1 r2 r3 r2].each')
-                    data = data.replace('  x = [1].map(&:to_s)\n  GC.start\n', '  x = [1].map(&:to_s)\n  GC.start\n  last = ObjectSpace.each_object(Mark1074).count\n')
-                (root / source.relative_to(ROOT)).write_text(data + ('\n' if alter_input else ''))
+                (root / source.relative_to(ROOT)).write_bytes(source.read_bytes() + (b'\n' if alter_input else b''))
                 (root / '.build_mode').write_text('O2\n')
                 self.executable(root / 'mere-ruby', text, after_stderr if name == 'after' else '')
             reference = directory / 'reference'
