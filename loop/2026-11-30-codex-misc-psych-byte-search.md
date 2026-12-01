@@ -1,5 +1,53 @@
 # Use binary delimiter constants in the Psych scanner
 
+## Completed current-main full-fixture measurement
+
+Full-fixture tight-GC measurement, 2026-12-01: main `b5c4249a` versus candidate `dcc5dc2f`. The candidate merges that main commit with a merge commit; the merge was pushed normally, without rebasing or force-pushing. This measurement does not depend on a pending Rails-2 memory fix.
+
+All **12 runs complete**, exit 0, and match Ruby 4.0.10's full-fixture output/checksums. The input contains the original **65,536 citations records**, rendered before measurement from the committed Rails fixture. Both engines use **`MERE_RUBY_GC_TIGHT=1`, seed 1**, and the same ordinary O2 compiler/dependency pins (Mere `9dec2ff6`, mgz `661a01d8`). Evaluator runs leave `MERE_RUBY_VM` unset; VM runs set it to 1.
+
+Per engine, the serial order is **main, candidate, main, candidate, main, candidate**. The timeout is **7,200 seconds per run** on both revisions; no run reaches it. No other heavy workload was launched alongside this comparison. No Rails cold run or whole unit suite was launched.
+
+Every entry below is the **median of three completed per-process measurements** from `/usr/bin/time -l`. Wall time, instructions, peak memory footprint, and maximum RSS cover startup, load, and validation; fixture rendering is excluded. The footprint column uses the tool's **`peak memory footprint`** counter. The RSS column uses its separate **`maximum resident set size`** counter. Neither is an instantaneous RSS sample.
+
+| Engine | Revision | Wall seconds | Retired instructions | Peak footprint MiB | Peak RSS MiB |
+|---|---|---:|---:|---:|---:|
+| evaluator | main `b5c4249a` | 1,106.30 | 10,362,425,220,987 | 695.845 | 705.328 |
+| evaluator | candidate `dcc5dc2f` | 1,087.81 | 9,561,045,674,103 | 694.610 | 704.094 |
+| VM | main `b5c4249a` | 1,106.68 | 9,709,083,065,956 | 755.720 | 765.625 |
+| VM | candidate `dcc5dc2f` | 1,123.78 | 10,112,917,288,746 | 802.939 | 741.641 |
+
+**Assessment: the VM candidate is worse on median peak footprint by 47.219 MiB (+6.248%).** Evaluator median peak footprint decreases 1.234 MiB (-0.177%). VM median peak RSS decreases 23.984 MiB (-3.133%), so that RSS decrease does not remove the footprint regression. VM wall time increases 1.545% and retired instructions increase 4.159%; evaluator wall time decreases 1.671% and instructions decrease 7.734%.
+
+**I do not currently have a validated scanner-only fix that removes the VM footprint increase while retaining this optimization.** The parser already clears its source/window/token references after parsing, and the private-tree/cache experiments previously reported in PR #413 did not establish a fix on both engines. Those experiments are not part of this patch. The increase remains in this candidate; no GC/arena-policy change was added. **The PR remains draft.** This table supplies the requested full-fixture evidence; it is not a no-increase acceptance claim.
+
+Observed process peaks vary substantially. The three footprint peaks are retained here as well as in the raw record:
+
+| Engine | Revision | Three peak-footprint samples MiB |
+|---|---|---|
+| evaluator | main | 680.111, 736.204, 695.845 |
+| evaluator | candidate | 694.610, 705.673, 684.048 |
+| VM | main | 755.720, 668.032, 883.126 |
+| VM | candidate | 802.939, 668.907, 803.814 |
+
+Historical **8,192-record** tight-GC results, main `9d1c0f32` versus the original scanner candidate, seed 1, three alternating pairs per engine: instructions are medians; peak RSS is the **maximum of three**. Wall times and the distinct `peak memory footprint` counter were not retained in that saved record, so they are not reconstructed or substituted with load-time diagnostics from another revision.
+
+| Engine | Retired instructions, main → candidate | Maximum peak RSS MiB, main → candidate |
+|---|---:|---:|
+| evaluator | 242,322,504,117 → 197,931,258,642 | 223.469 → 229.719 |
+| VM | 242,385,293,780 → 198,038,674,584 | 227.781 → 224.578 |
+
+The historical 8,192-record evaluator RSS increase is 6.250 MiB; VM RSS decreases 3.203 MiB. These older scaled figures do not replace the full-fixture comparison above.
+
+The integration's scanner corpus case `1160` matches Ruby 4.0.10 on main/candidate and evaluator/VM (four comparisons). The runner also completed its 128-record check with 12 serial samples across both revisions and engines before the full measurement. Binary, parser-source, embedded-source, fixture, benchmark, and compiler hashes were verified after measurement. The raw record includes all 12 stdout/resource reports and recomputable medians: [measurement JSON](../bench/psych_citations_b5c4249a.json).
+
+Reproduce using `bench/psych_citations_measure.py` with `--main MAIN_TREE --candidate CANDIDATE_TREE --input FULL_INPUT.yml --reference-output REFERENCE.stdout --output NEW_RESULTS_DIR --count 65536 --seed 1 --timeout 7200`. Prepare the fixture and reference output using `bench/psych_citations.rb` under the pinned reference Ruby before starting the runner. Both trees must have ordinary O2 builds. Platform: macOS 26.7.3 arm64, Apple clang 21.0.0.
+
+## Historical diagnostics and validation
+
+The following record predates the completed b5c4249a comparison above. Its baseline,
+measurement limits, and acceptance status are historical.
+
 Use frozen binary delimiter constants when searching Psych's binary source windows. The old UTF-8 delimiter made
 String#index repeatedly check encoding compatibility across windows up to 64 KiB long. This preserves parser locations,
 scalar resolution, AST and visitor behavior. The embedded Psych source is regenerated; no GC/arena policy changes are
