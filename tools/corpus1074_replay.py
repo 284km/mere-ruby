@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Repeat historical and observation-isolated lifetime cases on the same O2 binary."""
+"""Repeat the unchanged landed-flow lifetime corpus case on two ordinary O2 builds."""
 import argparse
 import hashlib
 import json
@@ -38,7 +38,7 @@ def main():
     builds = {}
     for label, root, _ in sides:
         if digest(root / CASE) != CASE_SHA256[label]:
-            parser.error('the exact historical and count-after-loop inputs are required')
+            parser.error('the original unchanged corpus input is required')
         if (root / '.build_mode').read_text().strip() != 'O2':
             parser.error('both binaries must be ordinary O2 builds')
         builds[label] = dict(binary_sha256=digest(root / 'mere-ruby'),
