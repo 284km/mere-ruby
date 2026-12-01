@@ -26,8 +26,13 @@ Profiler records real process CPU durations around gc_collect_any, using a
 startup epoch that survives enable/disable/clear (review witness 673); latest_gc_info
 reports actual causes and weak-reference counts, without invented heap keys.
 Process.clock_gettime(CLOCK_PROCESS_CPUTIME_ID) shares that native CPU reader.
-The browser host has no process CPU clock: startup receives an ABI-correct
-boxed unavailable value, and enabling the profiler raises NotImplementedError.
+Where there is no process CPU clock (the browser host answers an ABI-correct
+boxed negative Float; on RISC-V the reader is absent), the answers are ruby's
+own when its gc.c finds no clock: the profiler still enables and records each
+collection with a GC_TIME and GC_INVOKE_TIME of 0.0, and
+`Process.clock_gettime(:CLOCK_PROCESS_CPUTIME_ID)` raises Errno::EINVAL,
+"Invalid argument - clock_gettime(...)", as process.c's clock_failed does for
+a clock it cannot read.
 
 The latest 157-RED intake has 12 accepted implementation matches, 57 exclusions
 and 88 handoffs. `unittest/gc_cases.tsv` retains all original 159 cases,
@@ -163,17 +168,46 @@ lost value is chased with.
 
 ## On RISC-V, what needs the C library is NotImplementedError
 
-A build for RV64 (`mere -rv64` of `tools/nothreads_tree.sh`'s tree) runs on
-a machine with no C library: no sockets, no poll, no pipe or dup, no umask or
-rlimits, no libm beyond what Mere implements itself. Mere refuses such an
-extern by a named failure when it is called, and mere-ruby reports it as
-ruby reports a function the machine does not have -- `IO.pipe` raises
-NotImplementedError, "fd_pipe() function is unimplemented on this machine",
-which a `rescue NotImplementedError` catches and an unrescued one reports
-with its line. (Before, the name was dropped on the way out and every such
-call read "mere-ruby: (ruby exception raised) (StandardError)".) What the
-startup and every write ask -- getpid, the signal setup, the rlimit table,
-the errno of a refused write -- is asked once and answered empty instead.
+A build for RV64 (`mere -rv64` of `tools/nothreads_tree.sh --coro`'s tree)
+runs on a machine with no C library. Mere's RISC-V backend answers many of the
+externs mere-ruby declares itself -- libm, files and descriptors, pipes,
+sockets, poll, rlimits, signals, spawn -- through the emulator's host device,
+by name and type. What it does not answer is mere-ruby's own C (the shims in
+tools/*_glue.c, libprism, OpenSSL, NKF): Mere refuses such an extern by a named
+failure when it is called, and mere-ruby reports it as ruby reports a function
+the machine does not have -- `fork` raises NotImplementedError, "fork()
+function is unimplemented on this machine", which a `rescue
+NotImplementedError` catches and an unrescued one reports with its line.
+(Before, the name was dropped on the way out and every such call read
+"mere-ruby: (ruby exception raised) (StandardError)". A refusal whose first
+catch is a class or module body still reads so.)
+
+Where a shim only refines an answer the machine can give, its absence falls
+back to that answer instead: Math.cbrt is libm's cbrt without the glibc
+correction, File::Stat has whole-second times, Process.clock_gettime reads the
+wall clock for every clock id but the CPU ones, and IO#pathconf's names are
+empty (Etc defines no PC_* constants). There is no CPU clock: the process one
+(see the GC section) and the thread one (CLOCK_THREAD_CPUTIME_ID) raise
+Errno::EINVAL, as ruby does for a clock it cannot read.
+
+A child's standard three are made blocking before it starts, as ruby makes
+them before exec. The emulator's host can set O_NONBLOCK (IO.pipe sets it on
+both ends) but can neither clear it nor read it, and the flag belongs to the
+open file description, which aliases, inherited descriptors and children all
+share -- so no descriptor's state can be established there. A spawn, system or
+IO.popen therefore raises NotImplementedError ("mr_fd_clear_nonblock()
+function is unimplemented on this machine") instead of starting a child whose
+output could stop at the first full pipe. A backtick runs while it takes its
+one-call path, which clears nothing; once the program holds a descriptor above
+2 that is not kept across exec (any open File or IO.pipe), or runs it off the
+main thread, the backtick spawns instead (Process.__bt_async) and is refused
+the same way.
+
+What the startup, every collection, the exit and every write ask -- getpid,
+the signal setup, the rlimit table, the CPU clock, NKF's cleanup, the errno of
+a refused write -- is asked so that a refusal is answered, never raised. CI
+compiles this tree for RV64 and runs tools/rv64_smoke.rb on the emulator (the
+rv64-build job).
 
 ## IO#timeout bounds descriptor reads and writes
 
