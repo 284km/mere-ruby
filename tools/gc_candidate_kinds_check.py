@@ -14,6 +14,8 @@ out = a.output.resolve()
 out.mkdir(parents=True, exist_ok=False)
 state = (ROOT / 'm_state.mere').read_text()
 main = (ROOT / 'main.mere').read_text()
+fiber = (ROOT / 'm_fiber.mere').read_text()
+watermark_base = fiber[fiber.index('let fb_wm_base ='):fiber.index('let fb_wm_now =')]
 constants = '\n'.join(re.findall(r'^let (?:arr_)?handle_base = .*;$', state, re.M))
 allocate = state[state.index('let arr_new ='):state.index('// Only the method-metadata cache')]
 watermark = main[main.index('let gc_mark_wm ='):main.index('// A conservative interval')]
@@ -46,6 +48,8 @@ let gc_mark_val = fn live -> fn (v: Val) ->
 checks = '''let require = fn (ok: bool) -> fn (message: str) -> if ok then () else fail message;
 let array = arr_new Nil;
 let array_id = match array with VArr n -> n | _ -> 0;
+let _ = require (fb_wm_base 1 == array_id) "initial Array watermark crossed handle domains";
+let _ = require (fb_wm_base 0 == handle_base && fb_wm_base 2 == handle_base && fb_wm_base 3 == handle_base) "non-Array watermark changed";
 let _ = map_set obj_cls handle_base "Mark";
 let live = map_new ();
 let _ = gc_mark_cand live handle_base;
@@ -57,7 +61,7 @@ let _ = require (map_len live == 2) "unexpected conservative roots";
 let _ = print "untyped object and array candidates retain only their own kind";
 0
 '''
-source = constants + '\n' + prefix + allocate + watermark + candidate + checks
+source = constants + '\n' + prefix + allocate + watermark_base + watermark + candidate + checks
 for label, text in [('fixed', source), ('overlap', source.replace(
         re.search(r'^let arr_handle_base = .*;$', constants, re.M).group(),
         'let arr_handle_base = handle_base;'))]:
