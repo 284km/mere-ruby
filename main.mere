@@ -569,9 +569,35 @@ import "ic/m_ic_nodes.mere";
 // a plain extern int would truncate nanoseconds at the C ABI boundary.
 extern fn mr_gc_process_cpu_time: unit -> float;
 extern fn mr_clock_read: int -> float;
+// The process CPU clock in seconds, or a negative Float where there is none.
+// That is the host's contract (tools/process_glue.c answers -1.0 when even
+// clock() fails; the playground's host always does), and a target with no C
+// library at all -- RISC-V, where the program is the machine -- refuses the
+// extern by a named failure, which is answered the same way here: this runs
+// at startup and around every collection, outside any Ruby frame, so the
+// failure would otherwise end every program before its first line.
+let gc_cpu_seconds = fn (u: unit) -> try_or (fn (u9: unit) -> mr_gc_process_cpu_time ()) (0.0 - 1.0);
+// Process.clock_gettime's other clocks, by kind; where the platform's reader
+// is absent (a target with no C library) each is Mere's own wall clock, as
+// all of them were before the reader -- except this thread's CPU time (kind
+// 4), which no wall clock stands in for: -1.0, which the prelude raises as
+// Errno::EINVAL, as it does the process CPU clock there and as ruby's
+// clock_failed does for a clock it cannot read.
+// (asked once, at the first read, whether the reader is there: m_state's
+//  math_cbrt says why then and not at startup)
+let clock_read_have = vec_new ();
+let clock_read_any = fn (kind: int) ->
+  let _ = (if vec_len clock_read_have > 0 then ()
+           else vec_push clock_read_have (try_or (fn (u9: unit) -> let _ = mr_clock_read 1 in 1) 0)) in
+  if vec_get clock_read_have 0 == 1 then mr_clock_read kind
+  else if kind == 4 then 0.0 - 1.0 else time ();
+// ...in nanoseconds, -1 for none
+let gc_cpu_ns = fn (u: unit) ->
+  let s9 = gc_cpu_seconds () in
+  if s9 < 0.0 then 0 - 1 else int_of_float (s9 * 1000000000.0);
 let gc_state =
   (let t = map_new () in
-   let _ = map_set t "prof_epoch" (int_of_float (mr_gc_process_cpu_time () * 1000000000.0)) in
+   let _ = map_set t "prof_epoch" (gc_cpu_ns ()) in
    t);
 // THE KNOBS EVERY STATEMENT READS, as slots rather than gc_state's string
 // keys: gc_safe_now and gc_pressure run between any two statements, and their
@@ -2983,7 +3009,7 @@ let gc_collect = fn env -> fn world ->
 // other, and the env in hand is handed over (gc_off_env) to be rooted as before.
 let gc_off_env = map_new ();
 let gc_collect_any = fn env -> fn world ->
-  let before9 = int_of_float (mr_gc_process_cpu_time () * 1000000000.0) in
+  let before9 = gc_cpu_ns () in
   let countweak9 = fn (u9: unit) ->
     if map_len weak_k == 0 then 0 else
     (let n9 = vec_new () in
@@ -3005,7 +3031,7 @@ let gc_collect_any = fn env -> fn world ->
      let _ = map_delete gc_state "inbody" in
      map_delete gc_off_env 0)
   else gc_collect env world) in
-  let after9 = int_of_float (mr_gc_process_cpu_time () * 1000000000.0) in
+  let after9 = gc_cpu_ns () in
   let _ = map_set gc_state "latest_by" by9 in
   let _ = map_set gc_state "weak_seen" weak9 in
   let _ = map_set gc_state "weak_kept" (countweak9 ()) in
@@ -3030,8 +3056,11 @@ let gc_collect_any = fn env -> fn world ->
   if flag_on gc_state "prof" then
     (let n9 = (if map_has gc_state "prof_n" then map_get gc_state "prof_n" else 0) in
      let k9 = "prof:" ++ str_of_int n9 in
-     let _ = map_set gc_state (k9 ++ ":ns") (after9 - before9) in
-     let _ = map_set gc_state (k9 ++ ":at") (before9 - map_get gc_state "prof_epoch") in
+     // (with no CPU clock both are 0, as ruby's gc.c records them when
+     //  current_process_time fails: the run is still recorded)
+     let epoch9 = map_get gc_state "prof_epoch" in
+     let _ = map_set gc_state (k9 ++ ":ns") (if before9 < 0 || after9 < before9 then 0 else after9 - before9) in
+     let _ = map_set gc_state (k9 ++ ":at") (if before9 < 0 || epoch9 < 0 then 0 else before9 - epoch9) in
      let _ = map_set gc_state (k9 ++ ":by") by9 in
      map_set gc_state "prof_n" (n9 + 1))
   else ();
@@ -19250,6 +19279,60 @@ and invoke_val_c0_inner = fn env -> fn world -> fn blk -> fn (recv0: Val) -> fn 
              (let _ = raise_exc world "Encoding::CompatibilityError"
                         ("incompatible character encodings: " ++ enc_msg_name ae ++ " and " ++ enc_msg_name pe) in ae)
            else put ae2) in
+        // An ordinary Hash needs no synthetic hng_key or per-name walk.
+        // Recheck the generation after a callback can redefine any hook.
+        let plain_hash9 = fn (hid9: int) ->
+          if not (mro_cache_on ()) || ref_on () || hook_tp_on ()
+             || map_has hng_prim_ids (hid9 * 8 + 3) then false
+          else
+            (let generation9 = mro_now () in
+             if vec_get join_hash_protocol_cache 0 == generation9 then vec_get join_hash_protocol_cache 1 == 1
+             else
+               (let absent9 = fn (nm9: str) ->
+                  not (has_meth world "Hash" nm9 || undef_blocked world "Hash" nm9
+                       || (map_has blt_alias_names nm9
+                           && not (str_eq (blt_alias_lookup world (ancestors_of world "Hash") nm9) ""))) in
+                let pristine9 = absent9 "to_str" && absent9 "to_ary"
+                             && absent9 "respond_to?" && absent9 "respond_to_missing?"
+                             && absent9 "method_missing" in
+                let _ = vec_set join_hash_protocol_cache 0 (mro_now ()) in
+                let _ = vec_set join_hash_protocol_cache 1 (if pristine9 then 1 else 0) in pristine9)) in
+        let hash_convert9 = fn (value9: Val) -> fn (name9: str) -> fn (target9: str) ->
+          (if (match value9 with VHsh hid9 -> plain_hash9 hid9 | _ -> false) then VNil
+           else let cls9 = hng_lookup_cls world value9 in
+           let alias9 = map_has blt_alias_names name9 && not (undef_blocked world cls9 name9)
+                     && not (str_eq (blt_alias_lookup world (ancestors_of world cls9) name9) "") in
+           let converted9 =
+             (if not alias9 then (match conv_try_result env world value9 name9 with (_, answer9) -> answer9)
+              else
+                (let available9 =
+                   (if has_meth world cls9 "respond_to?" then
+                      (let method9 = lookup_meth world cls9 "respond_to?" in
+                       let required9 = (match method9 with Meth (ps9, ds9, _) ->
+                           pos_required (pos_params (strip_block_params ps9)) ds9) in
+                       if required9 > 2 then
+                         (let _ = raise_exc world "ArgumentError"
+                           ("respond_to? must accept 1 or 2 arguments (requires " ++ str_of_int required9 ++ ")") in false)
+                       else
+                         (let extra9 = (match method9 with Meth (ps9, ds9, _) ->
+                             if takes_include_all ps9 ds9 then Cons (VBool true, Nil) else Nil) in
+                          truthy (invoke world noblk value9 cls9 "respond_to?" (Cons (VSym name9, extra9)))))
+                    else true) in
+                 if available9 then invoke_own env world noblk value9 name9 Nil false else VNil)) in
+           (match converted9 with
+              | VNil -> VNil
+              | VStr _ when str_eq target9 "String" -> converted9
+              | VArr _ when str_eq target9 "Array" -> converted9
+              | _ ->
+                (let real_name9 = fn (v9: Val) ->
+                   (let c9 = (match v9 with VClass c9 -> (if map_has modules c9 then "Module" else "Class")
+                               | _ -> hng_lookup_cls world v9) in
+                    cls_display world (if is_sng_cls c9 then sng_supername world c9 else c9)) in
+                 let owner9 = real_name9 value9 in
+                 raise_exc world "TypeError"
+                   ("can't convert " ++ owner9 ++ " to " ++ target9
+                    ++ " (" ++ owner9 ++ "#" ++ name9
+                    ++ " gives " ++ real_name9 converted9 ++ ")")))) in
         let seen = map_new () in
         let _ = map_set seen ("a" ++ str_of_int id0) VNil in
         // an element is a String, an Array (joined with the SAME separator at
@@ -19307,6 +19390,19 @@ and invoke_val_c0_inner = fn env -> fn world -> fn blk -> fn (recv0: Val) -> fn 
                  // Hash#to_s inspects its members through the object world.
                  // The leaf printer loses a nested object's class/ivars.
                  | VHsh hid ->
+                   (match hash_convert9 h "to_str" "String" with
+                    | VStr sh -> app e0 (sget sh) (enc_canon_name (senc_get sh))
+                    | _ ->
+                      (match hash_convert9 h "to_ary" "Array" with
+                       | VArr aid ->
+                         (let key9 = "h" ++ str_of_int hid in
+                          if map_has seen key9 then
+                            (let _ = raise_exc world "ArgumentError" "recursive array join" in e0)
+                          else
+                            (let _ = map_set seen key9 VNil in
+                             let joined9 = sub aid e0 in
+                             let _ = map_delete seen key9 in joined9))
+                       | _ ->
                    (match invoke_val_c env world noblk h "to_s" Nil false with
                     | VStr sh -> app e0 (sget sh) (enc_canon_name (senc_get sh))
                     | _ ->
@@ -19318,7 +19414,7 @@ and invoke_val_c0_inner = fn env -> fn world -> fn blk -> fn (recv0: Val) -> fn 
                          | VStr sh9 -> (sget sh9, enc_canon_name (senc_get sh9))
                          | _ -> (cls_display world cls9, "ASCII-8BIT")) in
                        app e0 ("#<" ++ nm9 ++ ":0x" ++ hex_pad16 (hid - handle_base) ++ ">")
-                         (if enc_all7 nm9 then "ASCII-8BIT" else enc9)))
+                         (if enc_all7 nm9 then "ASCII-8BIT" else enc9)))))
                  | _ -> app e0 (to_s h) "US-ASCII") in
               ljoin t e1 false)) in
         // ⚠ the TOP level is walked as ruby walks it, by index on the array as
@@ -19332,6 +19428,8 @@ and invoke_val_c0_inner = fn env -> fn world -> fn blk -> fn (recv0: Val) -> fn 
                    (match ys with
                     | Nil -> ()
                     | Cons (VStr _, t) -> pre t
+                    | Cons (hash9, _) when (match hash9 with VHsh _ -> true | _ -> false) ->
+                      (let _ = hash_convert9 hash9 "to_str" "String" in ())
                     | Cons (VObj oid8, _) ->
                       (if responds world (VObj oid8) "to_str"
                        then (let _ = invoke_val_c env world noblk (VObj oid8) "to_str" Nil false in ()) else ())
@@ -22295,7 +22393,8 @@ and invoke_val_c0_inner = fn env -> fn world -> fn blk -> fn (recv0: Val) -> fn 
           let rc9 = try_or (fn (u: unit) -> (if follow9 then file_stat (sget ph9) else file_lstat (sget ph9))) (0 - 2) in
           if rc9 == 0 - 2 then VSym "unavailable"
           else if rc9 != 0 then VNil
-          else arr_new (stat_fields_ns (mr_stat_times (sget ph9) (if follow9 then 1 else 0) 0) (stat_fields_from 0)))
+          // (no nanoseconds where the shim is absent: m_state's stat_times_or_none)
+          else arr_new (stat_fields_ns (stat_times_or_none (sget ph9) (if follow9 then 1 else 0) 0) (stat_fields_from 0)))
        | _ -> VNil)
     // File.__fstat_fields(fd): the same 13 numbers of fstat(2) on an open
     // descriptor -- a file unlinked while open still has them -- the errno
@@ -22306,7 +22405,7 @@ and invoke_val_c0_inner = fn env -> fn world -> fn blk -> fn (recv0: Val) -> fn 
          (let rc9 = try_or (fn (u: unit) -> file_fstat fd9) (0 - 2) in
           if rc9 == 0 - 2 then VSym "unavailable"
           else if rc9 != 0 then VInt (fd_last_errno ())
-          else arr_new (stat_fields_ns (mr_stat_times "" 2 fd9) (stat_fields_from 0)))
+          else arr_new (stat_fields_ns (stat_times_or_none "" 2 fd9) (stat_fields_from 0)))
        | _ -> VSym "unavailable")
     // File.__utime(path, atime, mtime): utime(2) in seconds, 0 or -1, and
     // :unavailable where the device is refused (File.utime then runs touch)
@@ -22420,7 +22519,10 @@ and invoke_val_c0_inner = fn env -> fn world -> fn blk -> fn (recv0: Val) -> fn 
     else if str_eq c "IO" && (str_len name == 8 && str_eq name "__sched?") then VBool fb_can_suspend
     // (IO#pathconf: fpathconf(3) by the name Etc::PC_* stands for; nil for
     //  no limit, -errno for a refusal)
-    else if str_eq c "IO" && (str_len name == 16 && str_eq name "__pathconf_names") then mkstr (fd_pathconf_names ())
+    else if str_eq c "IO" && (str_len name == 16 && str_eq name "__pathconf_names") then
+      // (none where the target has no fpathconf: Etc's module body asks at
+      //  `require "etc"`, so a refusal there ended tmpdir and fileutils too)
+      mkstr (pathconf_names_or_none ())
     else if str_eq c "IO" && (str_len name == 14 && str_eq name "__pathconf_var") then
       (match args with Cons (VStr h, _) -> VInt (fd_pathconf_var (sget h)) | _ -> VInt (0 - 1))
     else if str_eq c "IO" && (str_len name == 10 && str_eq name "__pathconf") then
@@ -23807,7 +23909,7 @@ and invoke_val_c0_inner = fn env -> fn world -> fn blk -> fn (recv0: Val) -> fn 
        else if (str_len name == 5 && str_eq name "asinh") then (match args with Cons (v, _) -> VFlt (asinh (to_f v)) | _ -> VFlt 0.0)
        else if (str_len name == 5 && str_eq name "acosh") then (match args with Cons (v, _) -> VFlt (acosh (to_f v)) | _ -> VFlt 0.0)
        else if (str_len name == 5 && str_eq name "atanh") then (match args with Cons (v, _) -> VFlt (atanh (to_f v)) | _ -> VFlt 0.0)
-       else if (str_len name == 4 && str_eq name "cbrt") then (match args with Cons (v, _) -> VFlt (mr_math_cbrt (to_f v)) | _ -> VFlt 0.0)
+       else if (str_len name == 4 && str_eq name "cbrt") then (match args with Cons (v, _) -> VFlt (math_cbrt (to_f v)) | _ -> VFlt 0.0)
        else if (str_len name == 4 && str_eq name "log2") then (match args with Cons (v, _) -> VFlt (big_log2 v) | _ -> VFlt 0.0)
        else if (str_len name == 5 && str_eq name "log10") then (match args with Cons (v, _) -> VFlt (big_log10 v) | _ -> VFlt 0.0)
        // below -1 is outside log1p's domain, a DomainError as ruby says it
@@ -25854,10 +25956,9 @@ and invoke_val_c0_inner = fn env -> fn world -> fn blk -> fn (recv0: Val) -> fn 
       (let get9 = fn (k9: str) -> (if map_has gc_state k9 then map_get gc_state k9 else 0) in
        match args with
        | Cons (VInt 0, _) -> VBool (flag_on gc_state "prof")
-       | Cons (VInt 1, _) ->
-         (if get9 "prof_epoch" < 0 then
-            raise_exc world "NotImplementedError" "this platform has no process CPU clock"
-          else (let _ = map_set gc_state "prof" 1 in VNil))
+       // (where there is no CPU clock the profiler still runs and records
+       //  each collection's time as 0.0, as ruby's does)
+       | Cons (VInt 1, _) -> (let _ = map_set gc_state "prof" 1 in VNil)
        | Cons (VInt 2, _) -> (let _ = map_set gc_state "prof" 0 in VNil)
        | Cons (VInt 3, _) ->
          (let rec clear9 = fn (i9: int) ->
@@ -26894,8 +26995,8 @@ and invoke_val_c0_inner = fn env -> fn world -> fn blk -> fn (recv0: Val) -> fn 
     //   test at -3.35 s and the runner could not read that line. The prelude
     //   now names the kind of clock (tools/process_glue.c lists them).
     else if str_eq c "Process" && (str_len name == 12 && str_eq name "__clock_read") then
-      (match args with Cons (VInt k9, _) -> VFlt (mr_clock_read k9) | _ -> VFlt (mr_clock_read 1))
-    else if str_eq c "Process" && str_eq name "__process_cpu" then VFlt (mr_gc_process_cpu_time ())
+      (match args with Cons (VInt k9, _) -> VFlt (clock_read_any k9) | _ -> VFlt (clock_read_any 1))
+    else if str_eq c "Process" && str_eq name "__process_cpu" then VFlt (gc_cpu_seconds ())
     // the two primitives the prelude's spawn / wait are written over: one
     // `sh -c` run to completion (its exit status back, and $? untouched --
     // spawn is not wait), and $? itself, which ruby code cannot assign
@@ -37685,7 +37786,10 @@ and invoke_with_block0 = fn env -> fn world -> fn blk -> fn (recv: Val) -> fn (n
              let all9 = (str_len name == 4 && str_eq name "gsub") || (str_len name == 5 && str_eq name "gsub!") in
              let bang9 = (str_len name == 5 && str_eq name "gsub!") || (str_len name == 4 && str_eq name "sub!") in
              match rx_gsub_blk2 world newblk pat9 pf9 sid all9 bang9 with
-             | (r, re) ->
+             | (_, _, FBreak value9) -> value9
+             | (_, _, FReturn value9) -> value9
+             | (_, _, FRaise value9) -> value9
+             | (r, re, _) ->
                // the block may have run its own matches: $~ afterwards is THIS
                // method's last (gsub) / first (sub) match again.
                let _ = (if all9 then (let _ = rb_scan_lastpub world pat9 pf9 s0 (senc_get sid) in ())
@@ -39047,10 +39151,12 @@ and dispatch_prim0 = fn env -> fn world -> fn blk -> fn (recv: Val) -> fn (name:
                   let ok9 = ok90 && (if str_eq from "ASCII-8BIT" && c9 >= 128 then str_eq to "ASCII-8BIT" else true) in
                   if ok9 then emit_put t9 (b9)
                   else
-                    // undefined in the destination: the fallback decides,
-                    // then :undef => :replace, then ruby's own error.
-                    (let explicit9 = (match optv "replace" with VStr _ -> true | _ -> false) in
-                     if und_rep && explicit9 then emit_put t9 (rep_bytes)
+                    // Replacement mode wins over fallback, including when it
+                    // uses the default replacement. There is no failing
+                    // character to hand to Ruby code in that mode: making a
+                    // String for every codepoint grew the String stores even
+                    // after the characters had been collected.
+                    (if und_rep then emit_put t9 (rep_bytes)
                      else
                      // the fallback is handed the character as the failing
                      // step sees it -- in UTF-8, the pivot every path here
@@ -39085,10 +39191,9 @@ and dispatch_prim0 = fn env -> fn world -> fn blk -> fn (recv: Val) -> fn (name:
                           if fok9 then emit_put t9 (fb9)
                           else (match raise_exc world "ArgumentError" "too big fallback string" with _ -> strbuf_to_str eb))
                      | _ ->
-                       if und_rep then emit_put t9 (rep_bytes)
                        // xml: writes what the destination lacks as a
                        // hexadecimal character reference, upper case
-                       else if (if str_eq xml9 "" then false else true) then
+                       if (if str_eq xml9 "" then false else true) then
                          emit_put t9 ((match encode_cps (decode_cps ("&#x" ++ hex_up c9 ++ ";") "UTF-8" 0) to_enc9 "" with (hb9, _) -> hb9))
                        // the two encoding NAMES ride on the exception, so its
                        // #source_encoding / #destination_encoding readers (in
@@ -79158,11 +79263,12 @@ and rx_find_start_go = fn (pat: str) -> fn (s: str) -> fn (i: int) ->
 // gsub/sub with a BLOCK: for each match, publish $~/$1..$9, call the block
 // with the whole match string, and use its (to_s'd) result as the
 // replacement. all=true replaces every match, all=false only the first.
+// A break/return/raise is separate from replacement text, in the fallback too.
 and rx_gsub_blk = fn world -> fn newblk -> fn (pat: str) -> fn (s: str) -> fn (all: bool) -> fn (i: int) -> fn (enc: str) -> fn (acc: str) ->
   let n = str_len s in
   let ps = rxe_start pat in
   let st = rx_find_start pat s i in
-  if st < 0 then acc ++ substring s i n
+  if st < 0 then (acc ++ substring s i n, FNext VNil)
   else
     let nb = (false, (Nil : str list), (Nil : Stmt list), map_new ()) in
     let _ = rx_clear_caps 1 in
@@ -79170,17 +79276,22 @@ and rx_gsub_blk = fn world -> fn newblk -> fn (pat: str) -> fn (s: str) -> fn (a
     let en = if en0 < 0 then st else en0 in
     let m = substring s st en in
     let _ = rx_publish world pat s (VInt st) enc in
-    let rv9 = flow_value (run_block world nb newblk (Cons (mkstr_e m enc, Nil))) in
+    match run_block world nb newblk (Cons (mkstr_e m enc, Nil)) with
+    | FBreak v9 when (if blk_is_lambda newblk then false else true) -> ("", FBreak v9)
+    | FReturn v9 when (if blk_is_lambda newblk then false else true) -> ("", FReturn v9)
+    | FRaise v9 -> ("", FRaise v9)
+    | f9 ->
+    let rv9 = flow_value f9 in
     let rep = w_to_s world rv9 in
     if en <= st then
       // zero-width match: insert the replacement, copy one char, advance.
       let acc2 = acc ++ substring s i st ++ rep in
-      if all then (if st >= n then acc2 else rx_gsub_blk world newblk pat s all (st + 1) enc (acc2 ++ substring s st (st + 1)))
-      else acc2 ++ substring s st n
+      if all then (if st >= n then (acc2, FNext VNil) else rx_gsub_blk world newblk pat s all (st + 1) enc (acc2 ++ substring s st (st + 1)))
+      else (acc2 ++ substring s st n, FNext VNil)
     else
       let acc2 = acc ++ substring s i st ++ rep in
       if all then rx_gsub_blk world newblk pat s all en enc acc2
-      else acc2 ++ substring s en n
+      else (acc2 ++ substring s en n, FNext VNil)
 
 // gsub/sub against a regex pattern, expanding \& / \0 / \1..\9 in the
 // replacement. all=true replaces every match, all=false only the first.
@@ -79278,7 +79389,8 @@ and rx_gsub_go2b = fn (pat: str) -> fn (fl: str) -> fn (s: str) -> fn (rep: str)
 // does (a block answering binary makes the result binary, an incompatible
 // answer is ruby's Encoding::CompatibilityError) -- and the bang forms
 // refuse a block that mutates the receiver mid-walk (ruby's RuntimeError).
-// Returns (text, encoding).
+// Returns (text, encoding, flow). Only normal completion publishes or writes
+// the assembled text; an interrupted block answers its original value.
 and rx_gsub_blk2 = fn world -> fn newblk -> fn (pat: str) -> fn (fl: str) -> fn (sid: int) -> fn (all: bool) -> fn (bang: bool) ->
   let s = sget sid in
   let e0 = enc_canon_name (senc_get sid) in
@@ -79309,17 +79421,24 @@ and rx_gsub_blk2 = fn world -> fn newblk -> fn (pat: str) -> fn (fl: str) -> fn 
         let _ = vec_set gst 0 (vec_get gst 0 + str_len piece) in
         let _ = (if vec_get gst 1 == 1 && (if enc_all7 piece then false else true) then vec_set gst 1 0 else ()) in
         ae2)) in
-  let fin = fn (ae: str) -> (strbuf_to_str gb, ae) in
+  let fin = fn (ae: str) -> (strbuf_to_str gb, ae, FNext VNil) in
   let rec go = fn (i: int) -> fn (ae: str) ->
     (match rxv_search_e pat fl s i e0 with
-     | RBadPat -> (rx_gsub_blk world newblk pat s all i (senc_get sid) (strbuf_to_str gb), ae)
+     | RBadPat ->
+       (match rx_gsub_blk world newblk pat s all i (senc_get sid) (strbuf_to_str gb) with
+        | (text9, flow9) -> (text9, ae, flow9))
      | RNoHit -> fin (app ae (substring s i n) e0)
      | RHit (st, en, saves) ->
        let ng2 = rx_ng_of fl pat in
        let _ = rxv_export_caps saves ng2 in
        let m = substring s st en in
        let _ = rx_publish_at world s st en ng2 (senc_get sid) in
-       let bv = flow_value (run_block world nb newblk (Cons (mkstr_e m (senc_get sid), Nil))) in
+       match run_block world nb newblk (Cons (mkstr_e m (senc_get sid), Nil)) with
+       | FBreak v9 when (if blk_is_lambda newblk then false else true) -> ("", ae, FBreak v9)
+       | FReturn v9 when (if blk_is_lambda newblk then false else true) -> ("", ae, FReturn v9)
+       | FRaise v9 -> ("", ae, FRaise v9)
+       | f9 ->
+       let bv = flow_value f9 in
        let _ = (if bang && (if str_eq (sget sid) s then false else true)
                 then (let _ = prim_raise "RuntimeError" "string modified" in ()) else ()) in
        // (and a block that FROZE the receiver: the write that follows is
