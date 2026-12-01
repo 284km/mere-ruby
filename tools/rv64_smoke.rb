@@ -37,43 +37,18 @@ rescue Errno::EINVAL => e
 end
 # => Errno::EINVAL
 # A child's standard three are blocking, as ruby makes them before exec. The
-# emulator's host can set O_NONBLOCK but can neither clear nor read it, so only
-# a descriptor this process opened and never made non-blocking is known to be
-# clear: a spawn handing the child anything else -- an IO.pipe end (which this
-# process made non-blocking) or its own inherited stdio (whose flag the parent
-# may have set) -- is refused, since the child would otherwise stop at the
-# first full pipe. A backtick runs while it takes the one-call path, and is
-# refused once a descriptor above 2 is held (it then spawns, handing the child
-# this process's inherited stdin and stderr).
+# emulator's host can set O_NONBLOCK (IO.pipe does, on both ends) but can
+# neither clear nor read it, so a spawn, system or IO.popen is refused rather
+# than started with a stdout that may stop at the first full pipe. A backtick
+# runs on its one-call path; once a descriptor above 2 is held, it spawns and
+# is refused too.
 p `echo plain`
 # => "plain\n"
 null_in = File.open(File::NULL)
 null_out = File.open(File::NULL, "w")
-p system("true", in: null_in, out: null_out, err: null_out)
-# => true
-# ...once: the child shares those descriptions from then on and could have
-# made them non-blocking
 begin
   system("true", in: null_in, out: null_out, err: null_out)
-  p :spawned_with_a_descriptor_a_child_held
-rescue NotImplementedError => e
-  p e.class
-end
-# => NotImplementedError
-# O_NONBLOCK belongs to the open file description that a dup shares: a dup of
-# a blocking descriptor is clear, and stops being so when the flag is set
-# through the original
-require "io/nonblock"
-original = IO.for_fd(IO.sysopen(File::NULL, "w"), "w")
-alias_out = original.dup
-p system("true", in: File.open(File::NULL), out: alias_out, err: File.open(File::NULL, "w"))
-# => true
-original = IO.for_fd(IO.sysopen(File::NULL, "w"), "w")
-alias_out = original.dup
-original.nonblock = true
-begin
-  system("true", in: File.open(File::NULL), out: alias_out, err: File.open(File::NULL, "w"))
-  p :spawned_with_an_alias_made_non_blocking
+  p :spawned_with_redirected_stdio
 rescue NotImplementedError => e
   p e.class
 end
@@ -89,6 +64,13 @@ end
 begin
   system("true")
   p :spawned_with_inherited_stdio
+rescue NotImplementedError => e
+  p e.class
+end
+# => NotImplementedError
+begin
+  IO.popen(["echo", "x"], &:read)
+  p :popen_ran
 rescue NotImplementedError => e
   p e.class
 end
