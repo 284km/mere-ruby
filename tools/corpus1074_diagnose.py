@@ -28,21 +28,24 @@ base={k:v for k,v in os.environ.items() if not k.startswith('MERE_RUBY_')}
 with (out/'trials.jsonl').open('w') as log:
  for name,source in variants.items():
   path=out/(name+'.rb');path.write_text(source)
+  (root/'corpus/1074_a_landed_return_value_is_not_kept.rb').write_text(source)
   for engine in ['evaluator','vm']:
    for off in [False,True]:
     env=base.copy()
     if engine=='vm':env['MERE_RUBY_VM']='1'
     if off:env['MERE_RUBY_NO_HASH_INDEX']='1'
-    r=subprocess.run(['./before/mere-ruby',str(path)],env=env,capture_output=True,text=True,timeout=30)
+    r=subprocess.run(['./mere-ruby','corpus/1074_a_landed_return_value_is_not_kept.rb'],env=env,capture_output=True,text=True,timeout=30)
     row=dict(variant=name,engine=engine,index='off' if off else 'on',exit=r.returncode,stdout=r.stdout,stderr=r.stderr);rows.append(row);log.write(json.dumps(row)+'\n');log.flush();print(json.dumps(row),flush=True)
  for name in ['original','after','after_extra_gc','top_extra_gc']:
   path=out/(name+'.rb')
+  (root/'corpus/1074_a_landed_return_value_is_not_kept.rb').write_text(path.read_text())
   for bit in [1,2,4]:
    for vm in [False,True]:
     env=base.copy();env['MERE_RUBY_GC_DBG']=str(bit);env['MERE_RUBY_NO_HASH_INDEX']='1'
     if vm:env['MERE_RUBY_VM']='1'
-    r=subprocess.run(['./before/mere-ruby',str(path)],env=env,capture_output=True,text=True,timeout=30)
+    r=subprocess.run(['./mere-ruby','corpus/1074_a_landed_return_value_is_not_kept.rb'],env=env,capture_output=True,text=True,timeout=30)
     row=dict(variant=name,dbg=bit,vm=vm,exit=r.returncode,stdout=r.stdout,stderr=r.stderr);rows.append(row);log.write(json.dumps(row)+'\n');log.flush();print(json.dumps(row),flush=True)
 (out/'summary.json').write_text(json.dumps(dict(binary_sha256=hashlib.sha256((root/'before/mere-ruby').read_bytes()).hexdigest(),rows=rows),indent=2))
+(root/'corpus/1074_a_landed_return_value_is_not_kept.rb').write_text(variants['after'])
 # A diagnostic screen must not be mistaken for successful repair acceptance.
 raise SystemExit(1)
