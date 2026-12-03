@@ -1,10 +1,12 @@
 # Use binary delimiter constants in the Psych scanner
 
-## Completed current-main full-fixture measurement
+## Completed full-fixture measurement on b5c4249a
 
 Full-fixture tight-GC measurement, 2026-12-01: main `b5c4249a` versus candidate `dcc5dc2f`. The candidate merges that main commit with a merge commit; the merge was pushed normally, without rebasing or force-pushing. This measurement does not depend on a pending Rails-2 memory fix.
 
 All **12 runs complete**, exit 0, and match Ruby 4.0.10's full-fixture output/checksums. The input contains the original **65,536 citations records**, rendered before measurement from the committed Rails fixture. Both engines use **`MERE_RUBY_GC_TIGHT=1`, seed 1**, and the same ordinary O2 compiler/dependency pins (Mere `9dec2ff6`, mgz `661a01d8`). Evaluator runs leave `MERE_RUBY_VM` unset; VM runs set it to 1.
+
+**Measurement scope:** these resource results apply to main `b5c4249a`, candidate runtime `dcc5dc2f`, and Mere `9dec2ff6`. The CI workflow at reviewed record head `8b2bd7cd` defaults to Mere `72bb0d09`. The recorded results do not establish memory acceptance for that compiler or for a newer main integration. This review follow-up performs no new native/resource measurement; the recorded VM footprint regression remains open.
 
 Per engine, the serial order is **main, candidate, main, candidate, main, candidate**. The timeout is **7,200 seconds per run** on both revisions; no run reaches it. No other heavy workload was launched alongside this comparison. No Rails cold run or whole unit suite was launched.
 
