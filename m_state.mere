@@ -38,6 +38,8 @@ extern fn tcp_set_timeout: int -> int -> int;
 // datagram socket (resolve, socket, connect), and send/recv move one datagram
 // through the arena; they are what UDPSocket#connect / #send / #recv are.
 extern fn mr_recvmsg_flags: int -> int;
+// accept(2): the descriptor or -errno (tools/socket_glue.c)
+extern fn mr_sock_accept: int -> int;
 extern fn mr_udp_connect: int -> str -> int -> int;
 extern fn udp_open: str -> int -> int;
 extern fn udp_send: int -> int -> int -> int;
@@ -144,6 +146,7 @@ extern fn mem_set_u8: int -> int -> int -> int;
 // ⚠ The `bytes` a call returns is the glue's one static buffer, reused by the
 // next call: the caller copies it into a Ruby string before anything else runs.
 extern fn prism_ser: int -> bytes -> bytes -> bytes;
+extern fn prism_error_spans: bytes -> bytes -> bytes;
 extern fn prism_ok: bytes -> bytes -> int;
 extern fn prism_more: bytes -> bytes -> int;
 extern fn prism_query: int -> bytes -> str -> int;
@@ -185,6 +188,9 @@ extern fn asinh: float -> float;
 extern fn acosh: float -> float;
 extern fn atanh: float -> float;
 extern fn mr_math_cbrt: float -> float;
+// ...and the plain libm one, for a target without that shim (RISC-V binds
+// this name to Mere's own cbrt)
+extern fn cbrt: float -> float;
 extern fn log2: float -> float;
 extern fn log10: float -> float;
 // ruby 4.0 added Math.log1p / Math.expm1; libm has had them all along.
@@ -202,6 +208,31 @@ extern fn mr_process_id: int -> str;
 // tools/process_glue.c: a file's times to the nanosecond (File::Stat).
 extern fn mr_stat_times: str -> int -> int -> str;
 extern fn mr_utimens: str -> int -> str -> int;
+// ...and O_NONBLOCK cleared, as a child's standard three are before exec
+// (1 cleared, 0 was clear, -errno).
+extern fn mr_fd_clear_nonblock: int -> int;
+// Where one of those shims only REFINES an answer the machine can give, a
+// target without it (RISC-V refuses an extern it has no C for, by a named
+// failure) answers the unrefined one: libm's cbrt without the glibc step,
+// no nanoseconds (stat_fields_ns keeps the whole-second fields), no
+// pathconf names (Etc then defines no PC_*). (Clearing O_NONBLOCK is not one
+// of these: the emulator's host can set the flag but neither clear nor read
+// it, so mr_fd_clear_nonblock is called as it is and refuses there.) Each try_or
+// is in a function of its own, outside the builtin dispatcher: one there
+// made every collection about 0.5% dearer (an explicit GC.start loop),
+// though the arm itself never ran. Math.cbrt asks once, at its first call,
+// whether its shim is there at all: a try_or a call was 200 instructions,
+// most of what the call costs. (At the first call, not at startup: the
+// playground's host answers that import by throwing, which no try_or catches
+// -- asked at startup, every program there would end.)
+let math_cbrt_have = vec_new ();
+let math_cbrt = fn (x: float) ->
+  let _ = (if vec_len math_cbrt_have > 0 then ()
+           else vec_push math_cbrt_have (try_or (fn (u9: unit) -> let _ = mr_math_cbrt 1.0 in 1) 0)) in
+  if vec_get math_cbrt_have 0 == 1 then mr_math_cbrt x else cbrt x;
+let stat_times_or_none = fn (p: str) -> fn (follow: int) -> fn (fd: int) ->
+  try_or (fn (u9: unit) -> mr_stat_times p follow fd) "";
+let pathconf_names_or_none = fn (u: unit) -> try_or (fn (u9: unit) -> fd_pathconf_names ()) "";
 extern fn getpid: unit -> int;
 // The process-identity questions <unistd.h> answers with an int, which is
 // the whole of what an extern can carry: the parent, a process group, a
@@ -440,6 +471,70 @@ let ivars_g = map_new ();
 // The collector drops a dead owner's entry. A prefix whose list would grow
 // past 4 KB, or a name holding chr 2, is marked chr 3 and listed by the walk.
 let iv_idx = map_new ();
+// AN OBJECT'S INSTANCE VARIABLES: SHAPES AND THE SLAB (note 559 step 2b).
+// An object's variables are kept in one slab of every object's values, in an
+// AREA of its own, and the names in a SHAPE: the names in the order they were
+// first set, a node of one tree that every object shares -- the shape of an
+// object with @a then @b is the child of @a's by "b" (ruby's shapes). An object
+// holds one int in obj_iv: its area's base and size class, and its shape
+// (iv_mk_rec). Its area is [base, base + cap), cap a power of 2 that holds the
+// shape's slots -- as many as its class's objects have come to need.
+// - A name's slot in a shape is asked of sh_slot ((shape, name) -> slot, or -1:
+//   asked once by walking the shape's parents, then remembered, "not there" too).
+// - An area too small for the next shape is moved into one twice its size; the
+//   old one goes back to its size's FREE LIST, as does a dead object's at the
+//   collector's sweep (the free area's first slot holds the next one, a VInt).
+//   The slab is never shorter than its high-water mark; the free lists reuse it.
+// - A removed variable leaves a mark in its slot (iv_absent, a Proc's handle
+//   of -1: no Ruby value) and the shape as it was. A listed name set again
+//   after its removal goes last, as in ruby: the object moves to the shape of
+//   its other names and that one (iv_readd). An internal name (iv_name_hidden)
+//   is written into its old slot: its place is never shown.
+// - TOO COMPLEX (ruby's word): an object that would need a new shape past the
+//   shape count's bound (MERE_RUBY_SHAPES_MAX, 2^18), or a class's eighth
+//   variation (a shape a class's object made beside another child of the same
+//   parent: ruby's SHAPE_MAX_VARIATIONS), or a shape of 4,096 names, moves to the
+//   table -- "<id>@<name>" keys and iv_idx -- for good: obj_iv holds -1 for it.
+//   The tree, the names' numbers and the remembered slots are never given back,
+//   and the bounds keep a program that makes names (`instance_variable_set
+//   ("@v#{i}")`) from growing them without end. MERE_RUBY_SHAPES=0 puts every
+//   object there (main before step 2b).
+let iv_nm = vec_new ();
+let iv_nm_id = map_new ();
+// shape s at 4s: its parent, its last name's number, its slots, its children
+let sh_tree = (let t = vec_new () in
+               let _ = vec_push t (0 - 1) in let _ = vec_push t (0 - 1) in
+               let _ = vec_push t 0 in let _ = vec_push t 0 in t);
+let sh_next = map_new ();
+let sh_slot = (let t = map_new () in let _ = map_compact t in t);
+let sh_cls_var = map_new ();
+// (their own arenas: map_bytes and vec_bytes read them, and the collector
+//  compacts them where it compacts the table)
+let obj_iv = (let t = map_new () in let _ = map_compact t in t);
+// ...and which of its keys are a String's, an Array's or a Hash's (kinds 1-3):
+// the collector asks this small set, not obj_iv, of every String, Array and
+// Hash it marks -- and nothing at all while no such one has a variable.
+// Written with obj_iv by iv_rec_put, emptied of the dead at the sweep.
+let iv_hng = (let t = map_new () in let _ = map_compact t in t);
+let iv_rec_put = fn (ok: int) -> fn (r: int) ->
+  let _ = (if ok % 8 != 0 && (if map_has iv_hng ok then false else true) then map_set iv_hng ok 1 else ()) in
+  map_set obj_iv ok r;
+let iv_slab = (let v = vec_new () in let _ = vec_push v VNil in let _ = vec_compact v in v);
+// each area size's free list (2^k at k), -1 for none
+let iv_free = (let v = vec_new () in
+               let rec fill = fn (i: int) -> if i >= 48 then () else (let _ = vec_push v (0 - 1) in fill (i + 1)) in
+               let _ = fill 0 in v);
+// 0: shapes on (MERE_RUBY_SHAPES), 1: the shape count's bound, 2: MERE_RUBY_SHAPES_CHECK,
+// 3: slots held
+let iv_env = fn (k: str) -> match env_var k with Some s -> s | None -> "";
+let iv_knobs = (let v = vec_new () in
+                let _ = vec_push v (if str_eq (iv_env "MERE_RUBY_SHAPES") "0" then 0 else 1) in
+                let _ = vec_push v (let s = iv_env "MERE_RUBY_SHAPES_MAX" in if str_eq s "" then 262144 else int_of_str s) in
+                let _ = vec_push v (if str_eq (iv_env "MERE_RUBY_SHAPES_CHECK") "" then 0 else 1) in
+                // 3: the slots the shaped objects hold (iv_entries)
+                let _ = vec_push v 0 in
+                v);
+let iv_key = fn (oid: int) -> fn (name: str) -> str_of_int oid ++ "@" ++ name;
 // How many instance variables of a String, an Array or a Hash -- keys
 // "str:<id>@name", "arr:..", "hsh:.." -- were ever written (iv_put counts).
 // Their owners have no index like an object's, so finding one's variables
@@ -447,6 +542,10 @@ let iv_idx = map_new ();
 // `instance_variables` of every String, Array and Hash made that walk to
 // find nothing: 100,000 instructions a `"abc".dup` in a program with 7,000
 // instance variables alive. Until the count leaves zero nobody walks.
+// (Since note 559 step 2b' a String's, an Array's and a Hash's variables are
+//  in their shape and the slab, and are found through the door; only an
+//  owner in the table -- MERE_RUBY_SHAPES=0, or too complex -- is written
+//  here, and only for those is the walk made.)
 let hiv_made = (let v = vec_new () in let _ = vec_push v 0 in v);
 // (one `let rec`, not two: each top-level let is a level of bracket depth)
 let rec iv_idx_add = fn (k: str) ->
@@ -474,6 +573,18 @@ let rec iv_idx_add = fn (k: str) ->
 //   test_module's complemented_method_entry loop)
 and iv_put = fn tbl -> fn (k: str) -> fn (v: Val) ->
   let c0 = (if str_len k > 0 then ord (char_at k 0) else 0) in
+  // (MERE_RUBY_SHAPES_CHECK=1: an object's key written here while the object
+  //  is not in the table is a writer that went around the door)
+  let _ = (if vec_get iv_knobs 2 > 0 && str_index_of k "@" > 0 then
+             (let at = str_index_of k "@" in
+              let ok = (if c0 >= 48 && c0 <= 57 then int_of_str (substring k 0 at) * 8
+                        else if at > 4 && str_starts_with k "str:" then int_of_str (substring k 4 at) * 8 + 1
+                        else if at > 4 && str_starts_with k "arr:" then int_of_str (substring k 4 at) * 8 + 2
+                        else if at > 4 && str_starts_with k "hsh:" then int_of_str (substring k 4 at) * 8 + 3
+                        else 0 - 1) in
+              if ok < 0 || (map_has obj_iv ok && map_get obj_iv ok == 0 - 1) then ()
+              else print_err ("shapes: a table write around the door: " ++ k ++ "\n"))
+           else ()) in
   let _ = (if c0 >= 48 && c0 <= 57 && (if map_has tbl k then false else true) then iv_idx_add k
            // (an instance variable of a String, an Array or a Hash: hiv_made)
            else if (c0 == 115 || c0 == 97 || c0 == 104) && str_len k > 4
@@ -489,14 +600,400 @@ and iv_put = fn tbl -> fn (k: str) -> fn (v: Val) ->
 // loader, m_prism_load.mere: a dozen variables a node, a million nodes in
 // ruby's test files, and growing the entry by one name per write was a third
 // of the loader). MERE_RUBY_IVAR_INDEX_CHECK=1 holds this to the table too.
+// AN OBJECT'S INSTANCE VARIABLE, by the object's id and the name without its
+// "@" (note 559). Every reader and writer of one object's variable goes
+// through these, so that where the variables are kept can change in one
+// place: an object's are in its shape and the slab (above), or the table's
+// "<id>@<name>" keys when it is too complex. A class's ("cls:..@"), a String's,
+// an Array's or a Hash's ("str:..@" and the like) and the table's other keys
+// ("$exc") are not an object's and keep their own spelling.
+let iv_absent = VProc (0 - 1);
+let sh_parent = fn (s: int) -> vec_get sh_tree (4 * s);
+let sh_name = fn (s: int) -> vec_get sh_tree (4 * s + 1);
+let sh_len = fn (s: int) -> vec_get sh_tree (4 * s + 2);
+let sh_count = fn (u: unit) -> vec_len sh_tree / 4;
+// (a record: ((base * 64) + its area's size class) * 2^24 + shape)
+let iv_rec_shape = fn (r: int) -> r % 16777216;
+let iv_rec_base = fn (r: int) -> r / 1073741824;
+let iv_rec_cap = fn (r: int) -> bit_shl 1 ((r / 16777216) % 64);
+let iv_cap_of = fn (n: int) -> (let rec go = fn (c: int) -> if c >= n then c else go (c * 2) in go 1);
+let iv_cap_class = fn (cap: int) -> (let rec go = fn (c: int) -> fn (k: int) -> if c >= cap then k else go (c * 2) (k + 1) in go 1 0);
+let iv_mk_rec = fn (b: int) -> fn (cap: int) -> fn (s: int) -> (b * 64 + iv_cap_class cap) * 16777216 + s;
+// how many slots a class's objects have come to need, at most: an object's
+// first area is that size (ruby's max_iv_count), so one whose initialize sets
+// five is not moved from an area of one to two, four and eight on the way --
+// each move a copy of its values in the slab's arena
+let sh_cls_cap = map_new ();
+// (a name's number, made if new; and only asked)
+let iv_nid = fn (name: str) ->
+  if map_has iv_nm_id name then map_get iv_nm_id name
+  else (let n = vec_len iv_nm in let _ = vec_push iv_nm name in let _ = map_set iv_nm_id name n in n);
+let iv_nid_find = fn (name: str) -> if map_has iv_nm_id name then map_get iv_nm_id name else 0 - 1;
+let iv_name_hidden = fn (name: str) ->
+  str_len name > 0
+  && (let c = ord (char_at name 0) in
+      c == 126 || (c >= 48 && c <= 57) || str_contains name (chr 1)
+      || (str_starts_with name "__" && (if str_starts_with name "__m_" || str_starts_with name "__um_" then false else true)));
+let iv_is_absent = fn (v: Val) -> match v with VProc h -> h < 0 | _ -> false;
+// THE read of a slot: the removed mark reads as `d` (the door and, in 2c, the
+// VM's cache both read through here -- nothing reads the slab itself)
+let iv_slot_read = fn (b: int) -> fn (i: int) -> fn (d: Val) ->
+  let v = vec_get iv_slab (b + i) in
+  match v with VProc h -> (if h < 0 then d else v) | _ -> v;
+let rec sh_walk = fn (s: int) -> fn (nid: int) ->
+  if s <= 0 then 0 - 1
+  else if sh_name s == nid then sh_len s - 1
+  else sh_walk (sh_parent s) nid;
+let sh_find = fn (s: int) -> fn (nid: int) ->
+  if s <= 0 || nid < 0 then 0 - 1
+  else (let k = s * 16777216 + nid in
+        if map_has sh_slot k then map_get sh_slot k
+        else (let i = sh_walk s nid in let _ = map_set sh_slot k i in i));
+// WHOSE variables: an OWNER KEY, the id times 8 and the kind, as the
+// collector's live set spells it -- 0 an object, 1 a String, 2 an Array, 3 a
+// Hash (note 559 step 2b'). obj_iv is keyed by it. The door below takes an
+// object's id (iv_*) or a String's, an Array's or a Hash's value (hiv_*).
+let iv_okind = fn (ok: int) -> ok % 8;
+// (the owner's keys in the table: "<id>@" for an object, "str:<id>@" and the
+// like for the others -- the table is where a too complex owner's are)
+let iv_tkey = fn (ok: int) -> fn (name: str) ->
+  let k = iv_okind ok in
+  (if k == 0 then str_of_int (ok / 8) ++ "@"
+   else (if k == 1 then "str:" else if k == 2 then "arr:" else "hsh:") ++ str_of_int (ok / 8) ++ "@")
+  ++ name;
+let iv_owner_cls = fn (ok: int) ->
+  let k = iv_okind ok in
+  if k == 0 then (if map_has obj_cls (ok / 8) then map_get obj_cls (ok / 8) else "Object")
+  else if k == 1 then "String" else if k == 2 then "Array" else "Hash";
+// the child of shape s by name nid for owner ok, made if new -- or -1 when
+// the object is to go to the table (TOO COMPLEX above)
+let sh_child = fn (s: int) -> fn (nid: int) -> fn (ok: int) ->
+  let k = s * 16777216 + nid in
+  if map_has sh_next k then map_get sh_next k
+  else if nid >= 16777216 || sh_count () >= vec_get iv_knobs 1 || sh_len s >= 4096 then 0 - 1
+  else
+    (let var = vec_get sh_tree (4 * s + 3) > 0 in
+     let cls = iv_owner_cls ok in
+     let nv = (if var then (if map_has sh_cls_var cls then map_get sh_cls_var cls else 0) else 0) in
+     if var && nv >= 8 then 0 - 1
+     else
+       (let _ = (if var then map_set sh_cls_var cls (nv + 1) else ()) in
+        let c = sh_count () in
+        let _ = vec_push sh_tree s in
+        let _ = vec_push sh_tree nid in
+        let _ = vec_push sh_tree (sh_len s + 1) in
+        let _ = vec_push sh_tree 0 in
+        let _ = vec_set sh_tree (4 * s + 3) (vec_get sh_tree (4 * s + 3) + 1) in
+        let _ = map_set sh_next k c in
+        c));
+// AN AREA of `cap` slots in a slab, its size class's free list first. The
+// slab and its free lists (2^k at k, -1 for none) are the caller's: the
+// objects' variables are iv_slab and iv_free; the frames' heads keep a slab
+// of their own (note 560 B: sharing one would let each call's copy grow the
+// objects' slab).
+let area_new = fn slab -> fn free -> fn (cap: int) ->
+  let k = iv_cap_class cap in
+  let h = vec_get free k in
+  if h >= 0 then
+    (let nx = (match vec_get slab h with VInt n -> n | _ -> 0 - 1) in
+     let _ = vec_set free k nx in
+     let _ = vec_set slab h VNil in
+     h)
+  else
+    (let b = vec_len slab in
+     let rec push = fn (i: int) -> if i >= cap then () else (let _ = vec_push slab VNil in push (i + 1)) in
+     let _ = push 0 in
+     b);
+// (an area given back: emptied, so nothing it held is kept, and its first slot
+//  the next free one -- an area given back is not to be marked)
+let area_free = fn slab -> fn free -> fn (b: int) -> fn (cap: int) ->
+  let k = iv_cap_class cap in
+  let rec clr = fn (i: int) -> if i >= cap then () else (let _ = vec_set slab (b + i) VNil in clr (i + 1)) in
+  let _ = clr 1 in
+  let _ = vec_set slab b (VInt (vec_get free k)) in
+  vec_set free k b;
+// HOW MANY instance variables there are, for the collector's pressure: the
+// table's entries and the shaped objects' slots. A slot is what a key of the
+// table was, and asking map_len of the table alone collected a fifth as often
+// once the objects left it (and a loop of objects made and dropped peaked a
+// tenth higher).
+let iv_slots_add = fn (n: int) -> vec_set iv_knobs 3 (vec_get iv_knobs 3 + n);
+let iv_entries = fn tbl -> map_len tbl + vec_get iv_knobs 3;
+let iv_rec_k = fn (ok: int) -> if map_has obj_iv ok then map_get obj_iv ok else 0 - 2;
+let iv_rec = fn (oid: int) -> iv_rec_k (oid * 8);
+// (a shaped record's area, given back -- the collector's sweep, the move to the table)
+let iv_rec_free = fn (r: int) ->
+  let s = iv_rec_shape r in
+  if s > 0 then (let _ = iv_slots_add (0 - sh_len s) in area_free iv_slab iv_free (iv_rec_base r) (iv_rec_cap r)) else ();
+// the slots of shape s in order, as (slot, name number)
+let iv_shape_slots = fn (s: int) ->
+  (let rec go = fn (t: int) -> fn (acc: (int * int) list) ->
+     if t <= 0 then acc else go (sh_parent t) (Cons ((sh_len t - 1, sh_name t), acc)) in
+   go s Nil);
+// an object's shaped variables moved to the table, in their order, for good
+// (TOO COMPLEX above), and its area given back
+let iv_to_table = fn tbl -> fn (ok: int) ->
+  let r = iv_rec_k ok in
+  // (in the table first: what is written there now is through the door)
+  let _ = iv_rec_put ok (0 - 1) in
+  if r > 0 then
+    (let b = iv_rec_base r in
+     let _ = list_iter (iv_shape_slots (iv_rec_shape r)) (fn (p: int * int) ->
+               let (i, nid) = p in
+               let v = vec_get iv_slab (b + i) in
+               if iv_is_absent v then () else iv_put tbl (iv_tkey ok (vec_get iv_nm nid)) v) in
+     iv_rec_free r)
+  else ();
+// the object (record r, 0 for none yet) moves to its shape's child c, and v
+// goes in c's last slot: into a bigger area when c's slots outgrow its own --
+// as big as its class's objects have come to need (sh_cls_cap)
+let iv_grow = fn (ok: int) -> fn (r: int) -> fn (c: int) -> fn (v: Val) ->
+  let s = iv_rec_shape r in
+  let b = iv_rec_base r in
+  let n0 = sh_len s in
+  let n1 = sh_len c in
+  let cap0 = (if s == 0 then 0 else iv_rec_cap r) in
+  let _ = iv_slots_add 1 in
+  if n1 <= cap0 then
+    (let _ = vec_set iv_slab (b + n1 - 1) v in
+     iv_rec_put ok (r - s + c))
+  else
+    (let cls = iv_owner_cls ok in
+     let h = (if map_has sh_cls_cap cls then map_get sh_cls_cap cls else 0) in
+     let _ = (if n1 > h then map_set sh_cls_cap cls n1 else ()) in
+     let cap1 = iv_cap_of (if n1 > h then n1 else h) in
+     let nb = area_new iv_slab iv_free cap1 in
+     let rec cp = fn (i: int) -> if i >= n0 then () else (let _ = vec_set iv_slab (nb + i) (vec_get iv_slab (b + i)) in cp (i + 1)) in
+     let _ = cp 0 in
+     let _ = (if cap0 > 0 then area_free iv_slab iv_free b cap0 else ()) in
+     let _ = vec_set iv_slab (nb + n1 - 1) v in
+     iv_rec_put ok (iv_mk_rec nb cap1 c));
+// a LISTED name set again after its removal goes last, as in ruby: the object
+// moves to the shape of its other names in their order and then that one
+let iv_readd = fn tbl -> fn (ok: int) -> fn (r: int) -> fn (nid: int) -> fn (v: Val) ->
+  let s = iv_rec_shape r in
+  let b = iv_rec_base r in
+  let rec kept = fn (xs: (int * int) list) ->
+    (match xs with
+     | Nil -> (Nil : (int * int) list)
+     | Cons ((i, n), rest) ->
+       (if n != nid && (if iv_is_absent (vec_get iv_slab (b + i)) then false else true)
+        then Cons ((i, n), kept rest) else kept rest)) in
+  let keep = kept (iv_shape_slots s) in
+  let rec path = fn (t: int) -> fn (xs: (int * int) list) ->
+    (match xs with
+     | Nil -> sh_child t nid ok
+     | Cons ((_, n), rest) -> (let c = sh_child t n ok in if c < 0 then c else path c rest)) in
+  let c = path 0 keep in
+  if c < 0 then
+    (let _ = iv_to_table tbl ok in iv_put tbl (iv_tkey ok (vec_get iv_nm nid)) v)
+  else
+    (let cap = iv_cap_of (sh_len c) in
+     let nb = area_new iv_slab iv_free cap in
+     let rec put = fn (j: int) -> fn (xs: (int * int) list) ->
+       (match xs with
+        | Nil -> vec_set iv_slab (nb + j) v
+        | Cons ((i, _), rest) -> (let _ = vec_set iv_slab (nb + j) (vec_get iv_slab (b + i)) in put (j + 1) rest)) in
+     let _ = put 0 keep in
+     let _ = iv_rec_free r in
+     let _ = iv_slots_add (sh_len c) in
+     iv_rec_put ok (iv_mk_rec nb cap c));
+// ...the door itself, by the owner key (iv_k_*) and the name without its "@"
+let iv_k_get_or = fn tbl -> fn (ok: int) -> fn (name: str) -> fn (d: Val) ->
+  let r = iv_rec_k ok in
+  if r >= 0 then
+    (let i = sh_find (iv_rec_shape r) (iv_nid_find name) in
+     if i < 0 then d else iv_slot_read (iv_rec_base r) i d)
+  else if r == 0 - 2 then d
+  else (let k = iv_tkey ok name in if map_has tbl k then map_get tbl k else d);
+let iv_k_has = fn tbl -> fn (ok: int) -> fn (name: str) ->
+  let r = iv_rec_k ok in
+  if r >= 0 then
+    (let i = sh_find (iv_rec_shape r) (iv_nid_find name) in
+     i >= 0 && (if iv_is_absent (vec_get iv_slab (iv_rec_base r + i)) then false else true))
+  else if r == 0 - 2 then false
+  else map_has tbl (iv_tkey ok name);
+let iv_k_set = fn tbl -> fn (ok: int) -> fn (name: str) -> fn (v: Val) ->
+  let r = iv_rec_k ok in
+  if r == 0 - 1 then iv_put tbl (iv_tkey ok name) v
+  else if r == 0 - 2 && vec_get iv_knobs 0 == 0 then
+    (let _ = iv_rec_put ok (0 - 1) in iv_put tbl (iv_tkey ok name) v)
+  else
+    (let r0 = (if r < 0 then 0 else r) in
+     let s = iv_rec_shape r0 in
+     let b = iv_rec_base r0 in
+     let nid = iv_nid name in
+     let i = sh_find s nid in
+     if i >= 0 then
+       (if iv_is_absent (vec_get iv_slab (b + i)) && (if iv_name_hidden name then false else true)
+        then iv_readd tbl ok r0 nid v
+        else vec_set iv_slab (b + i) v)
+     else
+       (let c = sh_child s nid ok in
+        if c < 0 then (let _ = iv_to_table tbl ok in iv_put tbl (iv_tkey ok name) v)
+        else iv_grow ok r0 c v));
+let iv_k_del = fn tbl -> fn (ok: int) -> fn (name: str) ->
+  let r = iv_rec_k ok in
+  if r >= 0 then
+    (let i = sh_find (iv_rec_shape r) (iv_nid_find name) in
+     if i < 0 then () else vec_set iv_slab (iv_rec_base r + i) iv_absent)
+  else if r == 0 - 1 then map_delete tbl (iv_tkey ok name)
+  else ();
+// an OBJECT's variable, by its id
+let iv_get_or = fn tbl -> fn (oid: int) -> fn (name: str) -> fn (d: Val) -> iv_k_get_or tbl (oid * 8) name d;
+let iv_get = fn tbl -> fn (oid: int) -> fn (name: str) -> iv_k_get_or tbl (oid * 8) name VNil;
+let iv_has = fn tbl -> fn (oid: int) -> fn (name: str) -> iv_k_has tbl (oid * 8) name;
+let iv_set = fn tbl -> fn (oid: int) -> fn (name: str) -> fn (v: Val) -> iv_k_set tbl (oid * 8) name v;
+let iv_del = fn tbl -> fn (oid: int) -> fn (name: str) -> iv_k_del tbl (oid * 8) name;
+// a STRING's, an ARRAY's or a HASH's: its owner key, or -1 for any other value
+let hiv_ok = fn (v: Val) ->
+  match v with
+  | VStr h -> h * 8 + 1
+  | VArr h -> h * 8 + 2
+  | VHsh h -> h * 8 + 3
+  | _ -> 0 - 1;
+// ...and the same by the name WITH its "@" (`k`, as the evaluator spells it)
+let iv_at = fn (k: str) -> if str_len k > 0 && str_eq (char_at k 0) "@" then substring k 1 (str_len k) else k;
+let iv_get_at = fn tbl -> fn (oid: int) -> fn (k: str) -> iv_get_or tbl oid (iv_at k) VNil;
+let iv_has_at = fn tbl -> fn (oid: int) -> fn (k: str) -> iv_has tbl oid (iv_at k);
+let iv_set_at = fn tbl -> fn (oid: int) -> fn (k: str) -> fn (v: Val) -> iv_set tbl oid (iv_at k) v;
+let iv_del_at_name = fn tbl -> fn (oid: int) -> fn (k: str) -> iv_del tbl oid (iv_at k);
+// A NEW object's variables, all at once, in the order of `names` (chr 2
+// between): the Prism node loader's (m_prism_load.mere), a dozen a node and a
+// million nodes in ruby's test files. Answers where the slots start -- the
+// loader writes the j-th name's value at base + j -- or -1: the object is in
+// the table (shapes off, or too complex), and the loader writes it there with
+// iv_file_new / iv_put_new. A node type's shape is made once (iv_new_sh).
+let iv_new_sh = map_new ();
+let iv_new_obj = fn (oid: int) -> fn (names: str) ->
+  if vec_get iv_knobs 0 == 0 then (let _ = iv_rec_put (oid * 8) (0 - 1) in 0 - 1)
+  else
+    (let c = (if map_has iv_new_sh names then map_get iv_new_sh names
+              else (let rec go = fn (t: int) -> fn (xs: str list) ->
+                      (match xs with
+                       | Nil -> t
+                       | Cons (n, rest) -> (let c = sh_child t (iv_nid n) (oid * 8) in if c < 0 then c else go c rest)) in
+                    let c = go 0 (str_split names (chr 2)) in
+                    let _ = (if c > 0 then map_set iv_new_sh names c else ()) in
+                    c)) in
+     if c <= 0 then (let _ = iv_rec_put (oid * 8) (0 - 1) in 0 - 1)
+     else (let cap = iv_cap_of (sh_len c) in
+           let nb = area_new iv_slab iv_free cap in
+           let _ = iv_rec_put (oid * 8) (iv_mk_rec nb cap c) in
+           let _ = iv_slots_add (sh_len c) in
+           nb));
 let iv_file_new = fn (pfx: str) -> fn (names: str) -> map_set iv_idx pfx names;
 let iv_put_new = fn tbl -> fn (k: str) -> fn (v: Val) -> map_set tbl k v;
+// one object's variables copied to another (dup, clone): the same shape, an
+// area of the same size, the removed marks too. Answers false when the copy
+// is not this simple -- the source in the table, or the copy already holding
+// variables -- and the caller copies name by name.
+let iv_k_copy = fn (src: int) -> fn (dst: int) ->
+  let r = iv_rec_k src in
+  if r == 0 - 2 then true
+  else if r < 0 || iv_rec_k dst != 0 - 2 then false
+  else
+    (let s = iv_rec_shape r in
+     if s == 0 then true
+     else
+       (let n = sh_len s in
+        let b = iv_rec_base r in
+        let nb = area_new iv_slab iv_free (iv_rec_cap r) in
+        let rec cp = fn (i: int) -> if i >= n then () else (let _ = vec_set iv_slab (nb + i) (vec_get iv_slab (b + i)) in cp (i + 1)) in
+        let _ = cp 0 in
+        let _ = iv_rec_put dst (iv_mk_rec nb (iv_rec_cap r) s) in
+        let _ = iv_slots_add n in
+        true));
+let iv_copy_shaped = fn (src: int) -> fn (dst: int) -> iv_k_copy (src * 8) (dst * 8);
+// one object's variable names in their order, Struct slots left out (they are
+// not instance variables) -- a shaped object's, from its shape, else Nil
+let iv_shape_names = fn (r: int) ->
+  let b = iv_rec_base r in
+  let rec go = fn (t: int) -> fn (acc: str list) ->
+    if t <= 0 then acc
+    else (let nm = vec_get iv_nm (sh_name t) in
+          if iv_is_absent (vec_get iv_slab (b + sh_len t - 1)) || str_contains nm (chr 1) then go (sh_parent t) acc
+          else go (sh_parent t) (Cons (nm, acc))) in
+  go (iv_rec_shape r) Nil;
+// ...an owner's, by its owner key: a shaped one's names, else Nil (one in the
+// table is listed by a walk of it, where hiv_made says there may be some)
+let iv_k_names = fn (ok: int) -> (let r = iv_rec_k ok in if r >= 0 then iv_shape_names r else (Nil : str list));
+// whether a shaped owner has any variable at all
+let iv_k_any = fn (ok: int) ->
+  (let r = iv_rec_k ok in r >= 0 && (match iv_shape_names r with Nil -> false | _ -> true));
+// whether an owner has any variable (a String's for `-str` and `$/ =`): a
+// shaped one's from its shape; one in the table by a walk of it, made only
+// when hiv_made says a String, an Array or a Hash ever had one there (and
+// with no Map made per question: hiv_seen is the one answer slot)
+let hiv_seen = (let v = vec_new () in let _ = vec_push v 0 in v);
+let iv_k_has_any = fn tbl -> fn (ok: int) ->
+  let r = iv_rec_k ok in
+  if r != 0 - 1 then iv_k_any ok
+  else if iv_okind ok != 0 && vec_get hiv_made 0 == 0 then false
+  else
+    (let pfx = iv_tkey ok "" in
+     let _ = vec_set hiv_seen 0 0 in
+     let _ = map_iter tbl (fn (k: str) -> fn (v: Val) ->
+               if str_len k > str_len pfx && str_starts_with k pfx then vec_set hiv_seen 0 1 else ()) in
+     vec_get hiv_seen 0 == 1);
+// every variable of owner src to owner dst (a String's, an Array's, a Hash's
+// dup and clone): the area whole when it can (iv_k_copy), else name by name
+// -- from src's shape, or from the table (gathered first: writing while
+// walking it moves it)
+let iv_k_copy_all = fn tbl -> fn (src: int) -> fn (dst: int) ->
+  if iv_k_copy src dst then ()
+  else
+    (let r = iv_rec_k src in
+     if r >= 0 then
+       (let b = iv_rec_base r in
+        list_iter (iv_shape_slots (iv_rec_shape r)) (fn (p: int * int) ->
+          let (i, nid) = p in
+          let v = vec_get iv_slab (b + i) in
+          if iv_is_absent v then () else iv_k_set tbl dst (vec_get iv_nm nid) v))
+     else if iv_okind src != 0 && vec_get hiv_made 0 == 0 then ()
+     else
+       (let pfx = iv_tkey src "" in
+        let ns = vec_new () in
+        let vs = vec_new () in
+        let _ = map_iter tbl (fn (k: str) -> fn (v: Val) ->
+                  if str_len k > str_len pfx && str_starts_with k pfx
+                  then (let _ = vec_push ns (substring k (str_len pfx) (str_len k)) in vec_push vs v) else ()) in
+        let rec put = fn (i: int) -> if i >= vec_len ns then () else (let _ = iv_k_set tbl dst (vec_get ns i) (vec_get vs i) in put (i + 1)) in
+        put 0));
+// A KEY OF THE WHOLE TABLE, for those that walk it -- the collector, the
+// copy of every variable, the listing's fallback, the files flushed at exit
+// (note 559 step 2a): whose it is, and where its name starts, is asked here,
+// not read off the key by each of them. (They walk with map_iter themselves:
+// a curried callback of the door's, called per variable, made a collection
+// two fifths dearer.)
+// (the id a key "<id>@<name>" belongs to, else -1)
+let rec iv_key_owner_go = fn (k: str) -> fn (i: int) -> fn (acc: int) ->
+  if i >= str_len k then 0 - 1
+  else
+    (let c = char_at k i in
+     if str_eq c "@" then (if i > 0 then acc else 0 - 1)
+     else if is_digit c then iv_key_owner_go k (i + 1) (acc * 10 + (ord c - 48))
+     else 0 - 1);
+let iv_key_owner = fn (k: str) ->
+  if str_len k == 0 then 0 - 1
+  else if is_digit (char_at k 0) then iv_key_owner_go k 0 0
+  else 0 - 1;
+// (the name is asked about in place -- iv_name_eq -- and cut
+//  out only when it is kept, iv_name: a String per variable at each
+//  collection was dear too. iv_del_at deletes the variable.)
+// (where a key's name starts)
+let iv_key_name_at = fn (k: str) -> str_index_of k "@" + 1;
+let iv_name_eq = fn (s: str) -> fn (at: int) -> fn (lit: str) -> str_len s - at == str_len lit && str_ends_with s lit;
+let iv_name = fn (s: str) -> fn (at: int) -> substring s at (str_len s);
+let iv_del_at = fn tbl -> fn (o: int) -> fn (s: str) -> fn (at: int) -> map_delete tbl s;
 // the class an object's REFUSAL MESSAGE names: its own, never the singleton
 // that `def o.x` hung on it. (is_sng_cls lives in the eval chain, far below
 // the two other askers, so the prefix test is written out here once.)
 let obj_cls_name = fn (oid: int) ->
   let c = (if map_has obj_cls oid then map_get obj_cls oid else "Object") in
-  if str_len c >= 5 && str_eq (substring c 0 5) "(sng:"
+  // (a WHOLE singleton name only: a class defined inside one, "(sng:159)::M",
+  //  is the object's class itself -- `.class` answered Object for it)
+  if str_len c >= 5 && str_eq (substring c 0 5) "(sng:" && str_eq (char_at c (str_len c - 1)) ")"
   then (if map_has cls_sup c then map_get cls_sup c else "Object") else c;
 // (the current line, and the current file's and method's numbers -- see
 //  pos_names below; here so that an allocation can note them)
@@ -901,18 +1398,89 @@ let str_pg_touch = fn (p: int) ->
         let k = vec_get str_pg_dq_n 0 in
         let _ = (if k < vec_len str_pg_dq then vec_set str_pg_dq k p else vec_push str_pg_dq p) in
         vec_set str_pg_dq_n 0 (k + 1));
+// ⚠ A BIG STRING IN AN ARENA OF ITS OWN. A page gives back the bytes of the
+// Strings that died in it only when it is compacted, and a compaction is
+// refused while a suspended stack points into the page's arena -- which the
+// program's stack, stopped below the collector, does for the page in use. So
+// the page kept every big String that died in it until its arena had doubled
+// (Mere's rule since v0.1.651): a loop of 1 MB Strings kept 44 to 54 MB in the
+// page, where 6.5 MB lived. A String of str_big_min bytes or more is kept in a
+// Vec of its own instead, with the page's slot "", and its Vec is recycled at
+// the next sweep after the String died or was replaced: nothing points into
+// it then, whatever points into the page.
+// (Recycled at the SWEEP and not at once: the old text may be in flight in
+//  the very call that replaces it -- `sput id (sraw id ++ tail)`. vec_recycle
+//  gives the growth back and keeps one 256-byte block, and the Vec goes to a
+//  pool for the next big String.)
+let str_big_min = 262144;
+let str_big = (let t = map_new () in let _ = map_compact t in t);
+let str_big_dead = vec_new ();
+let str_big_dead_n = (let v = vec_new () in let _ = vec_push v 0 in v);
+let str_big_pool = vec_new ();
+let str_big_pool_n = (let v = vec_new () in let _ = vec_push v 0 in v);
+let str_big_tot = (let v = vec_new () in let _ = vec_push v 0 in v);
+let str_big_take = fn (u: unit) ->
+  let n = vec_get str_big_pool_n 0 in
+  if n > 0 then (let v = vec_get str_big_pool (n - 1) in let _ = vec_set str_big_pool_n 0 (n - 1) in v)
+  else (let v = vec_new () in let _ = vec_compact v in v);
+// the handle's own Vec, if it has one, to be recycled at the next sweep
+// ⚠ ...and its bytes still counted until then (review, Major): they are
+//   still there. Taken off at once, a String replaced again and again by
+//   another big one counted one copy while every copy stayed, and the
+//   pressure never asked for the sweep that would have given them back --
+//   128 replaces of 1 MB went from 69 to 199 MB with no collection.
+let str_big_let_go = fn (id: int) ->
+  if map_len str_big > 0 && map_has str_big id then
+    (let v = map_get str_big id in
+     let k = vec_get str_big_dead_n 0 in
+     let _ = (if k < vec_len str_big_dead then vec_set str_big_dead k v else vec_push str_big_dead v) in
+     let _ = vec_set str_big_dead_n 0 (k + 1) in
+     map_delete str_big id)
+  else ();
+let str_big_put = fn (id: int) -> fn (s: str) ->
+  let _ = str_big_let_go id in
+  let v = str_big_take () in
+  let _ = vec_push v s in
+  let _ = vec_set str_big_tot 0 (vec_get str_big_tot 0 + str_len s) in
+  map_set str_big id v;
+// at a sweep that runs off the program's stack (not `nc`)
+let str_big_sweep = fn (u: unit) ->
+  let k = vec_get str_big_dead_n 0 in
+  let rec go = fn (j: int) ->
+    if j >= k then ()
+    else (let v = vec_get str_big_dead j in
+          let _ = vec_set str_big_tot 0 (vec_get str_big_tot 0 - str_len (vec_get v 0)) in
+          let _ = vec_recycle v in
+          let n = vec_get str_big_pool_n 0 in
+          let _ = (if n < vec_len str_big_pool then vec_set str_big_pool n v else vec_push str_big_pool v) in
+          let _ = vec_set str_big_pool_n 0 (n + 1) in
+          go (j + 1)) in
+  let _ = go 0 in
+  let _ = vec_set str_big_dead_n 0 0 in
+  map_compact str_big;
 let sraw = fn (id: int) ->
   let i = id - handle_base in
   let pg = (if map_has str_store (i / 4096) then map_get str_store (i / 4096) else str_pg_empty) in
   let o = i - (i / 4096) * 4096 in
-  if o < vec_len pg then vec_get pg o else "";
+  let v = (if o < vec_len pg then vec_get pg o else "") in
+  if str_len v == 0 && map_len str_big > 0 && map_has str_big id then vec_get (map_get str_big id) 0 else v;
 let sput = fn (id: int) -> fn (s: str) ->
   let i = id - handle_base in
   let pg = (if map_has str_store (i / 4096) then map_get str_store (i / 4096) else str_pg_empty) in
   let o = i - (i / 4096) * 4096 in
   if o < vec_len pg then
-    (let _ = map_set str_pg_changed (i / 4096) 1 in
-     let _ = str_pg_touch (i / 4096) in vec_set pg o s) else ();
+    (if str_len s >= str_big_min then
+       // (a big String written over another is bytes made, as mkstr counts
+       //  them: the safepoint asks for the pressure once 16 MB have been)
+       (let _ = vec_set str_pg_add 0 (vec_get str_pg_add 0 + str_len s) in
+        let _ = str_big_put id s in
+        if str_len (vec_get pg o) == 0 then ()
+        else (let _ = map_set str_pg_changed (i / 4096) 1 in
+              let _ = str_pg_touch (i / 4096) in vec_set pg o ""))
+     else
+       (let _ = str_big_let_go id in
+        let _ = map_set str_pg_changed (i / 4096) 1 in
+        let _ = str_pg_touch (i / 4096) in vec_set pg o s)) else ();
 // vec_compact can defer a pinned page. Keep its mutation bit until its
 // capacity actually decreases, as in the dense-page implementation.
 let str_pg_try_compact = fn pg ->
@@ -970,7 +1538,7 @@ let str_bytes = fn (u: unit) ->
           go (j + 1)) in
   let _ = go 0 in
   let _ = vec_set str_pg_dq_n 0 0 in
-  vec_get str_pg_tot 0 + vec_get str_pg_add 0;
+  vec_get str_pg_tot 0 + vec_get str_pg_add 0 + vec_get str_big_tot 0;
 // ⚠ ONE SNAPSHOT PER SUBJECT, NOT PER MATCH. A MatchData keeps the subject it
 // matched against (for #string / #pre_match / #post_match / $` / $'), and it
 // has to be the text AS IT WAS -- ruby's MatchData holds a frozen copy. Making
@@ -1009,7 +1577,9 @@ let mkstr = fn (s: str) ->
   let p = n / 4096 in
   let _ = vec_set str_pg_add 0 (vec_get str_pg_add 0 + str_len s) in
   let _ = map_set str_pg_changed p 1 in
-  let _ = vec_push (map_get str_store p) s in
+  let _ = (if str_len s >= str_big_min
+           then (let _ = vec_push (map_get str_store p) "" in str_big_put (handle_base + n) s)
+           else vec_push (map_get str_store p) s) in
   let _ = vec_set str_n 0 (n + 1) in
   let _ = (if vec_get atr_on 0 > 0 then atr_note ("str:" ++ str_of_int (handle_base + n)) else ()) in
   VStr (handle_base + n);
@@ -1027,7 +1597,9 @@ let mkstr_join = fn (parts: str list) ->
     match xs with Nil -> total | Cons (x, rest) -> size rest (total + str_len x) in
   let _ = vec_set str_pg_add 0 (vec_get str_pg_add 0 + size parts 0) in
   let _ = map_set str_pg_changed (n / 4096) 1 in
-  let _ = vec_push (map_get str_store (n / 4096)) (str_join "" parts) in
+  let _ = (if size parts 0 >= str_big_min
+           then (let _ = vec_push (map_get str_store (n / 4096)) "" in str_big_put (handle_base + n) (str_join "" parts))
+           else vec_push (map_get str_store (n / 4096)) (str_join "" parts)) in
   let _ = vec_set str_n 0 (n + 1) in
   let _ = (if vec_get atr_on 0 > 0 then atr_note ("str:" ++ str_of_int (handle_base + n)) else ()) in
   VStr (handle_base + n);
@@ -1162,16 +1734,20 @@ let str_is_ascii = fn (hid: int) ->
 // ASCII after a string that was valid UTF-8 (or was not) leaves it so -- an
 // ASCII byte can neither finish nor break a multibyte character. Dropping
 // them made every `s << x; s.size` rescan the whole receiver.
+// (the two answers kept across an append of y: see str_push; also the C
+//  API's MR_STR_CAT, which appends in place)
+let str_append_answers = fn (id: int) -> fn (y: str) ->
+  let a_c = map_has str_ascii id in
+  let v_c = map_has str_valid8 id in
+  if a_c || v_c then
+    (let y7 = str_all_ascii_go y 0 (str_len y) in
+     let _ = (if y7 then () else (if a_c then (let _ = map_set str_ascii id false in ()) else ())) in
+     (if y7 then () else (if v_c then (let _ = map_delete str_valid8 id in ()) else ())))
+  else ();
 let str_push = fn (id: int) -> fn (y: str) ->
   if str_len y == 0 then ()
   else
-    let a_c = map_has str_ascii id in
-    let v_c = map_has str_valid8 id in
-    let _ = (if a_c || v_c then
-               (let y7 = str_all_ascii_go y 0 (str_len y) in
-                let _ = (if y7 then () else (if a_c then (let _ = map_set str_ascii id false in ()) else ())) in
-                (if y7 then () else (if v_c then (let _ = map_delete str_valid8 id in ()) else ())))
-             else ()) in
+    let _ = str_append_answers id y in
     if map_len str_pend > 0 && map_has str_pend id then
       (let k = map_get str_pend id in
        let _ = map_set str_pch (id * 64 + k) y in
@@ -1205,11 +1781,21 @@ let stdin_src_pos = map_new ();
 //   (test_hash's test_st_literal_memory_leak, note 404). The sweep deletes a
 //   dead hash's entry now; hash_ctr counts the handles issued.
 let hash_store = (let t = map_new () in let _ = map_compact t in t);  // (an arena of its own from birth: see arr_store)
+// Hash -> immutable metadata Array of pairs. These handles are marked from
+// the owning Hash, never as global roots, and swept with that owner.
+let hash_shared = (let t = map_new () in let _ = map_compact t in t);
+let hash_lazy = (let t = map_new () in let _ = map_compact t in t);
 let hash_ctr = (let v = vec_new () in let _ = vec_push v 0 in v);
 // the next handle a hash will get (the end of the range issued so far)
 let hash_next = fn (u: unit) -> handle_base + vec_get hash_ctr 0;
 // the stored pair list of a hash (none, for a handle no hash holds any more)
-let hst_get = fn (id: int) -> if map_has hash_store id then map_get hash_store id else (Nil : Val list);
+let hst_get = fn (id: int) ->
+  if map_len hash_shared > 0 && map_has hash_shared id then deref (map_get hash_shared id)
+  else if map_has hash_store id then map_get hash_store id else (Nil : Val list);
+// Every pair-list publication detaches this owner from its immutable copy.
+let hst_publish = fn (id: int) -> fn (xs: Val list) ->
+  let _ = (if map_len hash_shared > 0 && map_has hash_shared id then map_delete hash_shared id else ()) in
+  map_set hash_store id xs;
 // The signal names a program may trap, and the handlers it registered
 // (signal_traps, keyed by the short name). Nothing outside delivers a signal
 // to this process's handlers; the one source there is -- Process.kill of our
@@ -1281,10 +1867,21 @@ let fn hkey_obj_ident_fwd: Val -> bool;
 // killed test_hash at the 20th of its 306 tests.
 let fn hcbi_fwd: int -> bool;
 let hkey_busy = map_new ();
+// a String key's encoding, as far as it decides which keys are the same: ""
+// for the strings eql? compares by bytes alone across encodings, else the
+// encoding's name (see hkey_str_enc_fwd's definition, beside enc_canon_name)
+let fn hkey_str_enc_fwd: int -> str;
 let rec hkey_digest = fn (k: Val) ->
   match k with
   | VInt n -> "i" ++ str_of_int n
-  | VStr h -> "s" ++ sget h
+  // ⚠ THE BYTES ARE NOT THE WHOLE KEY. Two Strings are eql? when their bytes
+  //   are equal AND their encodings are comparable (rb_str_comparable, our
+  //   str_comparable): "ab" in UTF-16LE and "ab".b are two keys in ruby, and
+  //   were one wherever a hash had its index -- `{[] => 1, utf16 => 2, bin =>
+  //   3}.size` was 2 (#351's review). So a String outside the class that
+  //   compares by bytes alone carries its encoding.
+  | VStr h -> (let e = hkey_str_enc_fwd h in
+               if str_eq e "" then "s" ++ sget h else "S" ++ e ++ ":" ++ sget h)
   | VSym y -> "y" ++ y
   | VNil -> "n"
   | VBool b -> (if b then "t" else "f")
@@ -1313,7 +1910,7 @@ let rec hkey_digest = fn (k: Val) ->
   // different keys, so each element's digest is written with its LENGTH in
   // front: no separator can be confused with content.
   | VArr id -> hkey_cont ("A" ++ str_of_int id) "A" (deref id)
-  | VHsh id -> hkey_cont ("H" ++ str_of_int id) "H" (hderef_fwd id)
+  | VHsh id -> hkey_hash_cont id
   // ⚠ A PLAIN OBJECT KEY IS ITS IDENTITY. It answered "" and every hash keyed
   // by objects was scanned: 20,000 inserts took 48 s (WeakKeyMap's Bug #20691
   // test timed out). One with a #hash of its own still answers "" -- its code
@@ -1339,7 +1936,42 @@ and hkey_seq_go = fn (xs: Val list) -> fn (acc: str) ->
      else
        (let rest = hkey_seq_go t (acc ++ str_of_int (str_len d) ++ ":" ++ d) in
         // a later element that is not digestible poisons the whole key
-        if str_eq rest (chr 1) then chr 1 else rest));
+        if str_eq rest (chr 1) then chr 1 else rest))
+// Hash equality ignores pair order. Canonicalize whole encoded pairs, keeping
+// Array order unchanged, so equal Hash keys retain the same stored digest.
+and hkey_hash_cont = fn (id: int) ->
+  let busy = "H" ++ str_of_int id in
+  if map_has hkey_busy busy then ""
+  else
+    (let _ = map_set hkey_busy busy true in
+     let (valid, pairs) = hkey_hash_pairs (hderef_fwd id) Nil in
+     let answer = (if valid then "H" ++ str_join "" (hkey_hash_sort pairs) else "") in
+     let _ = map_delete hkey_busy busy in answer)
+and hkey_hash_pairs = fn (xs: Val list) -> fn (acc: str list) ->
+  match xs with
+  | Nil -> (true, acc)
+  | Cons (k, Cons (v, tail)) ->
+    let kd = hkey_digest k in
+    let vd = hkey_digest v in
+    if str_eq kd "" || str_eq vd "" then (false, Nil)
+    else hkey_hash_pairs tail (Cons (str_of_int (str_len kd) ++ ":" ++ kd ++ str_of_int (str_len vd) ++ ":" ++ vd, acc))
+  | _ -> (false, Nil)
+and hkey_hash_sort = fn (xs: str list) ->
+  match xs with
+  | Nil -> xs
+  | Cons (_, Nil) -> xs
+  | _ ->
+    let (a, b) = hkey_hash_halve xs Nil Nil in
+    hkey_hash_merge (hkey_hash_sort a) (hkey_hash_sort b)
+and hkey_hash_halve = fn (xs: str list) -> fn (a: str list) -> fn (b: str list) ->
+  match xs with Nil -> (a, b) | Cons (h, t) -> hkey_hash_halve t b (Cons (h, a))
+and hkey_hash_merge = fn (a: str list) -> fn (b: str list) ->
+  match a with
+  | Nil -> b
+  | Cons (x, xt) ->
+    (match b with
+     | Nil -> a
+     | Cons (y, yt) -> if str_compare x y <= 0 then Cons (x, hkey_hash_merge xt b) else Cons (y, hkey_hash_merge a yt));
 // A compare_by_identity hash is indexed too, by IDENTITY: an object's,
 // a String's, an Array's or a Hash's handle, an immediate's value. Two equal
 // Strings are two keys there, and a content digest would make them one -- so
@@ -1361,8 +1993,165 @@ let hkey_dig = fn (id: int) -> fn (k: Val) -> if hcbi_fwd id then hkey_ident k e
 // (the off-switch lives in main.mere, where env_get is in scope; this is the
 //  plain question "does this hash have an index", asked while maintaining it)
 let hidx_off = map_new ();
-let hidx_on = fn (id: int) -> map_has hash_indexed id;
-// ⚠ AN OVERWRITE IS WRITTEN TO THE INDEX ONLY. Storing a new value under a key
+let fn sfrozen_fwd: int -> bool;
+// Stored digests belong to entries, not to key object identities. Only
+// hashes with mutable native keys need these rows; immutable-key hashes
+// retain their compact-list/index representation. The rows contain native
+// strings only (digest and stable id), and have their own recyclable arenas.
+let fn hentry_key_same_fwd: bool -> Val -> Val -> bool;
+// A singleton needs only its insertion-time digest. Its key and value are
+// already in the pair list/index; allocate collision rows only as it grows.
+let hentry_single = (let t = map_new () in let _ = map_compact t in t);
+let hentry_rows = (let t = map_new () in let _ = map_compact t in t);
+let hentry_pool = vec_new ();
+let hentry_quar = vec_new ();
+let hentry_counts = (let v = vec_new () in let _ = vec_push v 0 in let _ = vec_push v 0 in v);
+let hentry_take = fn (u: unit) ->
+  let n = vec_get hentry_counts 0 in
+  let _ = vec_set qv_ctr 3 (vec_get qv_ctr 3 + 4096) in
+  if n > 0 then (let _ = vec_set hentry_counts 0 (n - 1) in vec_get hentry_pool (n - 1))
+  else (let v = vec_new () in let _ = vec_recycle v in v);
+let hentry_drop = fn (id: int) ->
+  let _ = (if map_len hentry_single > 0 && map_has hentry_single id then map_delete hentry_single id else ()) in
+  if map_has hentry_rows id then
+    (let v = map_get hentry_rows id in
+     let _ = map_delete hentry_rows id in
+     let n = vec_get hentry_counts 1 in
+     let _ = (if n < vec_len hentry_quar then vec_set hentry_quar n v else vec_push hentry_quar v) in
+     vec_set hentry_counts 1 (n + 1))
+  else ();
+let hentry_drain = fn (u: unit) ->
+  let rec go = fn (i: int) ->
+    if i >= vec_get hentry_counts 1 then () else
+      (let v = vec_get hentry_quar i in
+       let _ = vec_recycle v in
+       let n = vec_get hentry_counts 0 in
+       let _ = (if n < vec_len hentry_pool then vec_set hentry_pool n v else vec_push hentry_pool v) in
+       let _ = vec_set hentry_counts 0 (n + 1) in go (i + 1)) in
+  let _ = go 0 in vec_set hentry_counts 1 0;
+let hentry_mutable = fn (k: Val) ->
+  match k with VArr _ -> true | VHsh _ -> true | VStr h -> not (sfrozen_fwd h) | _ -> false;
+let rec hentry_needed = fn (xs: Val list) ->
+  match xs with Cons (k, Cons (_, t)) -> hentry_mutable k || hentry_needed t | _ -> false;
+// Reserved index keys begin with ~, outside the native digest tag alphabet.
+// Ordinary mutable buckets retain one key and stable entry id. Only a
+// historical digest shared by several entries needs individual value rows.
+let hentry_slot = fn (v: Val) -> match v with VInt n -> n | _ -> 0 - 1;
+let hentry_pos = fn rows -> fn (pos: int) -> int_of_str (vec_get rows (pos * 2 + 1));
+let hentry_bucket_add = fn (id: int) -> fn (d: str) -> fn (entry: int) -> fn (k: Val) -> fn (v: Val) ->
+  let ix = map_get hash_index id in
+  let sk = "~s" ++ d in
+  let ek = str_of_int entry in
+  let _ = (if map_has ix sk then
+    (let prior = hentry_slot (map_get ix sk) in
+     let tail = (if prior >= 0 then
+       (let pk = str_of_int prior in
+        let _ = map_set ix ("~rk" ++ pk) (map_get ix ("~k" ++ d)) in
+        let _ = map_set ix ("~rv" ++ pk) (map_get ix d) in
+        let _ = map_set ix ("~rn" ++ pk) (VInt entry) in
+        let _ = map_set ix ("~h" ++ d) (VInt prior) in
+        let _ = map_set ix sk (VInt (0 - 1)) in
+        let _ = map_delete ix ("~k" ++ d) in prior)
+       else hentry_slot (map_get ix ("~t" ++ d))) in
+     let _ = (if prior >= 0 then () else map_set ix ("~rn" ++ str_of_int tail) (VInt entry)) in
+     let _ = map_set ix ("~rk" ++ ek) k in
+     let _ = map_set ix ("~rv" ++ ek) v in
+     let _ = map_set ix ("~rn" ++ ek) (VInt (0 - 1)) in
+     map_set ix ("~t" ++ d) (VInt entry))
+    else (let _ = map_set ix sk (VInt entry) in map_set ix ("~k" ++ d) k)) in
+  map_set ix d v;
+let hentry_populate = fn (id: int) -> fn (xs: Val list) -> fn rows -> fn source ->
+  let ix = map_get hash_index id in
+  let rec flags = fn (ys: Val list) -> fn (i: int) ->
+    match ys with
+    | Cons (k, Cons (v, t)) ->
+      let d = vec_get rows (i * 2) in
+      let _ = map_set ix d v in
+      let _ = (if hentry_mutable k || map_has source ("~m" ++ d) then
+        (let _ = map_set ix ("~m" ++ d) (VBool true) in
+         match k with VStr _ -> map_set ix "~strings" (VBool true) | _ -> ()) else ()) in
+      flags t (i + 1)
+    | _ -> () in
+  let _ = flags xs 0 in
+  let rec values = fn (ys: Val list) -> fn (i: int) ->
+    match ys with
+    | Cons (k, Cons (v, t)) ->
+      let d = vec_get rows (i * 2) in
+      let _ = (if map_has ix ("~m" ++ d) then hentry_bucket_add id d (hentry_pos rows i) k v else ()) in
+      values t (i + 1)
+    | _ -> () in
+  let _ = values xs 0 in
+  map_set ix "~next" (if map_has source "~next" then map_get source "~next" else VInt (vec_len rows / 2));
+let hentry_make = fn (id: int) -> fn (xs: Val list) ->
+  let rows = hentry_take () in
+  let rec go = fn (ys: Val list) -> fn (i: int) ->
+    match ys with
+    | Cons (k, Cons (_, t)) ->
+      let _ = vec_push rows (if i == 0 && map_has hentry_single id then map_get hentry_single id else hkey_dig id k) in
+      let _ = vec_push rows (str_of_int i) in go t (i + 1)
+    | _ -> () in
+  let _ = go xs 0 in
+  // A singleton records that this entry was mutable at insertion, even if
+  // its String key has since been frozen before promotion.
+  let _ = (match xs with
+           | Cons (VStr key9, _) when sfrozen_fwd key9 && map_has hentry_single id ->
+             map_set (map_get hash_index id) ("~m" ++ map_get hentry_single id) (VBool true)
+           | _ -> ()) in
+  let _ = hentry_populate id xs rows (map_get hash_index id) in
+  let _ = (if map_has hentry_single id then map_delete hentry_single id else ()) in
+  map_set hentry_rows id rows;
+let hentry_insert = fn (id: int) -> fn (k: Val) -> fn (v: Val) ->
+  let ix = map_get hash_index id in
+  let rows = map_get hentry_rows id in
+  let entry = hentry_slot (map_get ix "~next") in
+  let d = hkey_dig id k in
+  let _ = (if hentry_mutable k then
+    (let _ = map_set ix ("~m" ++ d) (VBool true) in
+     match k with VStr _ -> map_set ix "~strings" (VBool true) | _ -> ()) else ()) in
+  let _ = (if map_has ix ("~m" ++ d) then hentry_bucket_add id d entry k v else ()) in
+  let _ = vec_push rows d in
+  let _ = vec_push rows (str_of_int entry) in
+  map_set ix "~next" (VInt (entry + 1));
+let hentry_remove = fn (id: int) -> fn (d: str) -> fn (entry: int) ->
+  let ix = map_get hash_index id in
+  let sk = "~s" ++ d in
+  let clear = fn (u: unit) ->
+    let _ = map_delete ix sk in let _ = map_delete ix ("~k" ++ d) in
+    let _ = map_delete ix ("~m" ++ d) in let _ = map_delete ix ("~h" ++ d) in
+    let _ = map_delete ix ("~t" ++ d) in map_delete ix d in
+  if not (map_has ix sk) then map_delete ix d
+  else if hentry_slot (map_get ix sk) >= 0 then clear ()
+  else
+    (let rec unlink = fn (at: int) -> fn (prior: int) ->
+       if at < 0 then () else
+       (let next = hentry_slot (map_get ix ("~rn" ++ str_of_int at)) in
+        if at == entry then
+          (let _ = (if prior < 0 then map_set ix ("~h" ++ d) (VInt next)
+                    else map_set ix ("~rn" ++ str_of_int prior) (VInt next)) in
+           let _ = (if hentry_slot (map_get ix ("~t" ++ d)) == at then map_set ix ("~t" ++ d) (VInt prior) else ()) in
+           let ek = str_of_int at in
+           let _ = map_delete ix ("~rk" ++ ek) in let _ = map_delete ix ("~rv" ++ ek) in
+           map_delete ix ("~rn" ++ ek))
+        else unlink next at) in
+     let _ = unlink (hentry_slot (map_get ix ("~h" ++ d))) (0 - 1) in
+     let head = hentry_slot (map_get ix ("~h" ++ d)) in
+     if head < 0 then clear ()
+     else
+       (let hk = str_of_int head in
+        let value = map_get ix ("~rv" ++ hk) in
+        let _ = (if hentry_slot (map_get ix ("~rn" ++ hk)) < 0 then
+          (let _ = map_set ix sk (VInt head) in
+           let _ = map_set ix ("~k" ++ d) (map_get ix ("~rk" ++ hk)) in
+           let _ = map_delete ix ("~rk" ++ hk) in let _ = map_delete ix ("~rv" ++ hk) in
+           let _ = map_delete ix ("~rn" ++ hk) in let _ = map_delete ix ("~h" ++ d) in
+           map_delete ix ("~t" ++ d)) else ()) in
+        map_set ix d value));
+let fn hidx_lazy_fwd: int -> bool;
+let hidx_on = fn (id: int) ->
+  if map_has hash_indexed id then true
+  else if map_len hash_lazy > 0 && map_has hash_lazy id then hidx_lazy_fwd id
+  else false;
+// ⚠ AN IMMUTABLE-KEY OVERWRITE IS WRITTEN TO THE INDEX ONLY. Storing a new value under a key
 //   the hash already has rebuilt the whole list and replaced it (hset), and
 //   hset drops the index -- so after one `h[k] = v` on an existing key every
 //   later read and write of that hash walked it: 100,000 overwrites over
@@ -1370,7 +2159,10 @@ let hidx_on = fn (id: int) -> map_has hash_indexed id;
 //   for every key of an indexed hash already; the list is marked STALE here
 //   (hash_stale) and its values are taken from the index when someone needs
 //   the list (hderef, hstale_fold) -- the keys and their order do not change
-//   on an overwrite, in ruby either.
+//   on an overwrite, in ruby either. Mutable-key entries keep their values
+//   in deferred per-entry rows only when several entries retain the same stored
+//   digest. Unique stored digests use the ordinary indexed value, even after
+//   a key changes. Pair lists are materialized once when needed.
 // how many iterations of each hash are running (ruby's iter_lev): adding a
 // key, rehash and compare_by_identity refuse while it is above 0. Raised and
 // lowered around the hash's own iterators in builtin_iter (main.mere).
@@ -1391,7 +2183,7 @@ let hpend_fold = fn (id: int) ->
   then
     (let q = map_get hash_pending id in
      let merged = list_append (hst_get id) (hvec_pairs q (vec_len q - 1) (Nil : Val list)) in
-     let _ = map_set hash_store id merged in
+     let _ = hst_publish id merged in
      let _ = map_delete hash_pending id in
      qv_drop q)
   else ();
@@ -1403,6 +2195,16 @@ let hpend_drop = fn (id: int) ->
         qv_drop q)
   else ();
 let hash_stale = (let t = map_new () in let _ = map_compact t in t);  // (its own arena: a write per hash / string made, compacted at the sweep -- note 441)
+let rec hstale_vals_at = fn (id: int) -> fn (xs: Val list) -> fn rows -> fn (pos: int) ->
+  match xs with
+  | Cons (k, Cons (v, t)) ->
+    (let d = vec_get rows (pos * 2) in
+     let ix = map_get hash_index id in
+     let latest = (if str_len d > 0 && map_has ix d then
+       (if map_has ix ("~s" ++ d) && hentry_slot (map_get ix ("~s" ++ d)) < 0
+        then map_get ix ("~rv" ++ str_of_int (hentry_pos rows pos)) else map_get ix d) else v) in
+     Cons (k, Cons (latest, hstale_vals_at id t rows (pos + 1))))
+  | other -> other;
 let rec hstale_vals = fn (id: int) -> fn (xs: Val list) ->
   match xs with
   | Cons (k, Cons (v, t)) ->
@@ -1418,8 +2220,14 @@ let hstale_fold = fn (id: int) ->
     (let _ = hpend_fold id in
      let _ = map_delete hash_stale id in
      if map_has hash_index id then
-       (let ys = hstale_vals id (hst_get id) in
-        let _ = map_set hash_store id ys in ())
+       (let ys = (if map_has hentry_rows id then hstale_vals_at id (hst_get id) (map_get hentry_rows id) 0
+                  else if map_has hentry_single id then
+                    (match hst_get id with
+                     | Cons (key, Cons (_, Nil)) ->
+                       Cons (key, Cons (map_get (map_get hash_index id) (map_get hentry_single id), Nil))
+                     | pairs -> pairs)
+                  else hstale_vals id (hst_get id)) in
+        let _ = hst_publish id ys in ())
      else ())
   else ();
 // anything the index cannot describe: the hash goes back to scanning
@@ -1448,6 +2256,7 @@ let hidx_pool_n =
    v);
 let hidx_quar = vec_new ();
 let hidx_release = fn (id: int) ->
+  let _ = hentry_drop id in
   if map_has hash_index id then
     (let ix = map_get hash_index id in
      let _ = map_delete hash_index id in
@@ -1477,6 +2286,7 @@ let hidx_drain = fn (u: unit) ->
   let _ = go 0 in
   vec_set hidx_pool_n 1 0;
 let hidx_drop = fn (id: int) ->
+  let _ = (if map_len hash_lazy > 0 && map_has hash_lazy id then map_delete hash_lazy id else ()) in
   // (a stale list is brought up to date while the index can still say how --
   //  the queue of new pairs keeps its own values, and hderef folds it later)
   let _ = hstale_fold id in
@@ -1501,7 +2311,6 @@ let hidx_start = fn (id: int) ->
 // #hash, a NaN, ... keep the index's "digest taken at the store" rule.
 // (a String key is plain only FROZEN: Hash[] stores the caller's own string,
 //  which the caller may still change -- test_s_AREF_key_tampering)
-let fn sfrozen_fwd: int -> bool;
 let hplain_key = fn (k: Val) ->
   match k with
   | VInt _ -> true | VSym _ -> true | VNil -> true | VBool _ -> true | VStr h -> sfrozen_fwd h
@@ -1527,14 +2336,44 @@ let hidx_get = fn (id: int) -> fn (d: str) -> map_get (map_get hash_index id) d;
 // `{}` filled in a loop -- which it was not: 0.574 s against 0.010 s for the
 // same 8,000 insertions, because starting from a literal left it unindexed
 // for its whole life.
-let rec hidx_seed = fn (id: int) -> fn (ys: Val list) ->
+let rec hidx_seed_go = fn (id: int) -> fn (ys: Val list) ->
   match ys with
   | Nil -> true
   | Cons (k, Cons (v, t)) ->
     (let d = hkey_dig id k in
      if str_eq d "" then false
-     else (let _ = hidx_put id d v in hidx_seed id t))
+     else (let _ = hidx_put id d v in hidx_seed_go id t))
   | _ -> false;
+let hidx_seed = fn (id: int) -> fn (xs: Val list) ->
+  match xs with
+  | Cons (key, Cons (value, Nil)) when hentry_mutable key && not (hcbi_fwd id) ->
+    (let digest = hkey_dig id key in
+     if str_eq digest "" then false else
+       (let _ = hidx_put id digest value in
+        let _ = map_set hentry_single id digest in true))
+  | _ -> if hidx_seed_go id xs then
+           (let _ = (if not (hcbi_fwd id) && hentry_needed xs then hentry_make id xs else ()) in true)
+         else false;
+// Copy the stored-entry association, including a key changed before dup.
+// This does not read values back from the index being checked by the walk.
+let hentry_copy = fn (src: int) -> fn (dst: int) -> fn (xs: Val list) ->
+  if map_len hentry_single > 0 && map_has hentry_single src then
+    (let digest = map_get hentry_single src in
+     let _ = hidx_drop dst in
+     let _ = hidx_start dst in
+     let _ = (match xs with Cons (_, Cons (value, Nil)) -> hidx_put dst digest value | _ -> ()) in
+     map_set hentry_single dst digest)
+  else if map_has hentry_rows src then
+    (let from = map_get hentry_rows src in
+     let source = map_get hash_index src in
+     let _ = hidx_drop dst in
+     let _ = hidx_start dst in
+     let into = hentry_take () in
+     let rec go = fn (i: int) ->
+       if i >= vec_len from then () else (let _ = vec_push into (vec_get from i) in go (i + 1)) in
+     let _ = go 0 in
+     let _ = hentry_populate dst xs into source in map_set hentry_rows dst into)
+  else ();
 // HOW MANY PAIRS a hash holds, kept once it has been counted: Hash#size and
 // #length walked the whole list (hash_len) each time. The doors that change
 // the count keep it -- a new key queued (hpush_new) +1, a key deleted
@@ -1549,7 +2388,7 @@ let mkhash = fn (xs: Val list) ->
   let _ = (if vec_get atr_on 0 > 0 then atr_note ("hsh:" ++ str_of_int id) else ()) in
   let _ = hcnt_drop id in
   let _ = vec_set hash_ctr 0 (vec_get hash_ctr 0 + 1) in
-  let _ = map_set hash_store id xs in
+  let _ = hst_publish id xs in
   // (a small hash of plain keys -- `{}`, `{a: 1}` -- is its list alone)
   let _ = (if hplain_small xs then ()
            else (let _ = hidx_start id in
@@ -1590,7 +2429,113 @@ let hset = fn (id: int) -> fn (xs: Val list) ->
   let _ = hpend_drop id in
   let _ = (if map_len hash_stale > 0 && map_has hash_stale id then map_delete hash_stale id else ()) in
   let _ = hidx_drop id in
-  let _ = map_set hash_store id xs in ();
+  let _ = hst_publish id xs in ();
+// Only immutable plain keys permit deferred index creation. In particular,
+// an Array key changing after dup must not acquire a new stored digest.
+let rec hplain_all = fn (xs: Val list) ->
+  match xs with
+  | Nil -> true
+  | Cons (key9, Cons (_, tail9)) -> hplain_key key9 && hplain_all tail9
+  | _ -> false;
+let hidx_lazy_fwd = fn (id: int) ->
+  let _ = map_delete hash_lazy id in
+  let xs9 = hst_get id in
+  if hplain_small xs9 then false
+  else (let _ = hidx_start id in
+        if hidx_seed id xs9 then true else (let _ = hidx_drop id in false));
+// Settle actual writes before reusing a snapshot. New pending or stale
+// values invalidate the old association through hst_publish when folded.
+let hshare_snapshot = fn (id: int) ->
+  let _ = hpend_fold id in
+  let _ = hstale_fold id in
+  if hcbi_fwd id then 0 - 1
+  else if map_has hash_shared id then map_get hash_shared id
+  else
+    (let xs9 = hst_get id in
+     // Keep the existing compact-list representation for small hashes.
+     if map_has hentry_rows id || hplain_small xs9 || (if hplain_all xs9 then false else true) then 0 - 1
+     else (match arr_new_metadata xs9 with
+           | VArr snapshot9 ->
+             (let _ = map_set hash_store id (Nil : Val list) in
+              let _ = map_set hash_shared id snapshot9 in snapshot9)
+           | _ -> 0 - 1));
+let hcopy_shared = fn (src: int) ->
+  let snapshot9 = hshare_snapshot src in
+  if snapshot9 < 0 then
+    (let xs = hst_get src in
+     // The source's stored digests are authoritative, including after a
+     // key changes. Do not build and immediately discard a fresh index.
+     let tracked = map_has hentry_single src || map_has hentry_rows src in
+     let copy = mkhash (if tracked then Nil else xs) in
+     let _ = (if tracked then (match copy with VHsh dst -> hst_publish dst xs | _ -> ()) else ()) in
+     let _ = (match copy with VHsh dst -> hentry_copy src dst xs | _ -> ()) in copy)
+  else (let copy9 = mkhash Nil in
+        let _ = (match copy9 with
+                 | VHsh dst -> (let _ = map_set hash_shared dst snapshot9 in map_set hash_lazy dst 1)
+                 | _ -> ()) in copy9);
+let hreplace_shared = fn (dst: int) -> fn (src: int) ->
+  let snapshot9 = hshare_snapshot src in
+  if snapshot9 < 0 then
+    (let xs = hst_get src in let _ = hset dst xs in hentry_copy src dst xs)
+  else (let _ = hset dst Nil in
+        let _ = map_set hash_shared dst snapshot9 in map_set hash_lazy dst 1);
+// A derived hash keeps each selected entry's insertion-time digest. Capture
+// by row position: the same key object can occur under several old digests.
+// The snapshot contains native digests/flags, not additional Ruby roots.
+let hentry_tracked = fn (id: int) ->
+  (map_len hentry_single > 0 && map_has hentry_single id) || map_has hentry_rows id;
+let hentry_snapshot = fn (id: int) ->
+  if not (hentry_tracked id) || hcbi_fwd id then None
+  else
+    (let saved9 = vec_new () in
+     let _ = (if map_has hentry_single id then
+       vec_push saved9 (map_get hentry_single id, true)
+     else
+       (let from9 = map_get hentry_rows id in
+        let source9 = map_get hash_index id in
+        let rec go9 = fn (i9: int) ->
+          if i9 >= vec_len from9 then () else
+            (let digest9 = vec_get from9 i9 in
+             let _ = vec_push saved9 (digest9, map_has source9 ("~m" ++ digest9)) in
+             go9 (i9 + 2)) in
+        go9 0)) in
+     Some saved9);
+let hentry_restore_saved = fn (id: int) -> fn (xs: Val list) -> fn saved9 ->
+  match saved9 with
+  | None -> ()
+  | Some from9 ->
+    (let n9 = list_len_v xs 0 / 2 in
+     let rec any9 = fn (i9: int) ->
+       if i9 >= n9 then false else
+         (match vec_get from9 i9 with (_, flag9) -> flag9 || any9 (i9 + 1)) in
+     if n9 == 0 || not (any9 0) then
+       // hset dropped both indexes. Keep the ordinary index when filtering
+       // away the last mutable key leaves a non-small immutable result.
+       (if hplain_small xs then ()
+        else (let _ = hidx_start id in if hidx_seed id xs then () else hidx_drop id))
+     else if n9 == 1 then
+       (let digest9 = (match vec_get from9 0 with (d9, _) -> d9) in
+        let _ = hidx_start id in
+        let _ = (match xs with Cons (_, Cons (v9, Nil)) -> hidx_put id digest9 v9 | _ -> ()) in
+        map_set hentry_single id digest9)
+     else
+       (let _ = hidx_start id in
+        let index9 = map_get hash_index id in
+        let rows9 = hentry_take () in
+        let rec copy9 = fn (i9: int) ->
+          if i9 >= n9 then () else
+            (match vec_get from9 i9 with
+             | (digest9, flag9) ->
+               (let _ = vec_push rows9 digest9 in
+                let _ = vec_push rows9 (str_of_int i9) in
+                let _ = (if flag9 then map_set index9 ("~m" ++ digest9) (VBool true) else ()) in
+                copy9 (i9 + 1))) in
+        let _ = copy9 0 in
+        let _ = map_set index9 "~next" (VInt n9) in
+        let _ = hentry_populate id xs rows9 index9 in
+        map_set hentry_rows id rows9));
+let hset_saved_entries = fn (id: int) -> fn (xs: Val list) -> fn saved9 ->
+  let _ = hset id xs in hentry_restore_saved id xs saved9;
 let hderef_fwd = fn (id: int) -> hderef id;
 // ⚠ A DELETE KEEPS THE INDEX, if the key has a digest. `hset` is the door for
 // "the list changed in a way this file did not choose" and it drops the index;
@@ -1601,18 +2546,41 @@ let hderef_fwd = fn (id: int) -> hderef id;
 let hdel_indexed = fn (id: int) -> fn (k: Val) -> fn (xs: Val list) ->
   let _ = hcnt_add id (0 - 1) in
   let keep = hidx_on id && (if str_eq (hkey_dig id k) "" then false else true) in
-  let _ = (if keep then (let _ = map_delete (map_get hash_index id) (hkey_dig id k) in ()) else ()) in
-  // (xs came from hderef, so it is current: nothing is stale any more)
+  let xs = (if map_has hentry_rows id then
+    (let old = map_get hentry_rows id in
+     let next = hentry_take () in
+     let query = hkey_dig id k in
+     let rec go = fn (ys: Val list) -> fn (i: int) -> fn (removed: bool) ->
+       match ys with
+       | Cons (key, Cons (value, tail)) ->
+         let d = vec_get old (i * 2) in
+         let entry = hentry_pos old i in
+         if not removed && str_eq d query && hentry_key_same_fwd (hcbi_fwd id) key k then
+           (let _ = hentry_remove id d entry in go tail (i + 1) true)
+         else (let _ = vec_push next d in
+               let _ = vec_push next (str_of_int entry) in
+               Cons (key, Cons (value, go tail (i + 1) removed)))
+       | _ -> (Nil : Val list) in
+     let pairs = go (hst_get id) 0 false in
+     let _ = hentry_drop id in
+     let _ = map_set hentry_rows id next in pairs)
+    else (let _ = (if map_has hentry_single id then map_delete hentry_single id else ()) in
+          let _ = (if keep then map_delete (map_get hash_index id) (hkey_dig id k) else ()) in xs)) in
+  // Stable entry ids let a delete keep every other deferred-value association.
   let _ = (if map_len hash_stale > 0 && map_has hash_stale id then map_delete hash_stale id else ()) in
-  // hset would drop the index; write the list underneath it instead
   let _ = hpend_drop id in
   let _ = (if keep then () else hidx_drop id) in
-  let _ = map_set hash_store id xs in ();
+  let _ = hst_publish id xs in ();
 // an existing key of an INDEXED hash takes a new value: the index says it,
 // and the list is stale until someone reads it (hderef)
 let hput_over = fn (id: int) -> fn (d: str) -> fn (v: Val) ->
   let _ = hidx_put id d v in
   map_set hash_stale id true;
+let hentry_over = fn (id: int) -> fn (d: str) -> fn (entry: int) -> fn (v: Val) ->
+  let ix = map_get hash_index id in
+  let _ = (if map_has ix ("~s" ++ d) && hentry_slot (map_get ix ("~s" ++ d)) < 0
+             then map_set ix ("~rv" ++ str_of_int entry) v else ()) in
+  hput_over id d v;
 // queue a pair whose key is NOT already present (the caller has checked)
 let hpush_new = fn (id: int) -> fn (k: Val) -> fn (v: Val) ->
   let _ = hcnt_add id 1 in
@@ -1623,14 +2591,18 @@ let hpush_new = fn (id: int) -> fn (k: Val) -> fn (v: Val) ->
   // loop runs, so the copies piled up, 961 -> 1601 MB for 300k hashes of ten
   // insertions, note 302.)
   let qn9 = (if map_len hash_pending > 0 && map_has hash_pending id then vec_len (map_get hash_pending id) / 2 else 0) in
-  let plain9 = (if hidx_on id then false
-                else if map_has hidx_off "o" then (match map_get hidx_off "o" with 1 -> false | _ -> true)
-                else true) in
+  let plain9 = not (hidx_on id) in
   let _ = (if plain9 && (if hplain_key k && hpairs_upto (hsettled id) 0 hsmall_max + qn9 < hsmall_max then false else true)
               && hplain_small (hsettled id)
            then (let _ = hpend_fold id in
                  let _ = hidx_start id in
                  if hidx_seed id (hsettled id) then () else hidx_drop id)
+           else ()) in
+  let _ = (if hidx_on id && not (hcbi_fwd id) && (map_has hentry_rows id || map_has hentry_single id || hentry_mutable k) then
+             (if map_has hentry_rows id then hentry_insert id k v
+              else (match hderef id with
+                    | Nil -> map_set hentry_single id (hkey_dig id k)
+                    | pairs -> (let _ = hentry_make id pairs in hentry_insert id k v)))
            else ()) in
   // keep the index in step, or give it up: a key it cannot digest means the
   // index no longer knows everything in this hash.
@@ -1761,8 +2733,7 @@ let cls_frozen = map_new ();
 //  and undef_method that lands there is refused, whichever path reaches it)
 let ofrozen_set = fn (id: int) ->
   let _ = map_set obj_frozen id "1" in
-  let k = str_of_int id ++ "@__modbk" in
-  if map_has ivars_g k then (match map_get ivars_g k with VClass b -> map_set cls_frozen b "1" | _ -> ()) else ();
+  if iv_has ivars_g id "__modbk" then (match iv_get ivars_g id "__modbk" with VClass b -> map_set cls_frozen b "1" | _ -> ()) else ();
 let ofrozen_get = fn (id: int) -> map_has obj_frozen id;
 // the caller has the id as TEXT (a singleton class name carries it), so this
 // is the one door that still parses; a non-numeric name is simply not an id.
@@ -2060,6 +3031,9 @@ let lambda_ids = (let t = map_new () in let _ = map_compact t in t);  // (its ow
 // a loaded file's name -> its realpath, when the two differ (file_rp_note)
 let file_rp = map_new ();
 let thr_body_v = (let v = vec_new () in let _ = vec_push v 0 in v);
+// Native Method-backed Proc ids only, weak metadata with integer values.
+// Swept with proc_store; ordinary and Ruby Method procs leave this empty.
+let native_method_procs = (let t = map_new () in let _ = map_compact t in t);
 let proc_arity = (let t = map_new () in let _ = map_compact t in t);  // (its own arena from birth, compacted by the sweep: note 300)
 // a sentinel prepended to a block's params when a lambda is installed as a
 // block (via &lambda): run_block detects it, strips it, and enforces strict
@@ -2128,9 +3102,35 @@ let meth_broke = map_new ();
 let yscan_defined = map_new ();
 // class name -> the frozen String Module#name answers for it (one per class)
 let cls_name_str = map_new ();
-// hash ids that reached the current call as the LAST element of a splat (see
-// r2k_unflag_tail); cleared as each method binds its parameters
-let r2k_splat = map_new ();
+// Transient argument notes for the call being prepared: empty keywords,
+// the single final splatted ruby2_keywords Hash, and whether a marked Proc
+// keeps that Hash (slot 2 is valid only while slot 1 names a Hash).
+// Native integer slots replace two string/integer maps.
+// Reset at the argument-list boundary; splats publish after their tail has
+// evaluated, so nested calls cannot overwrite an outer call's note.
+let arg_notes = (let v = vec_new () in let _ = vec_push v 0 in
+                 let _ = vec_push v 0 in let _ = vec_push v 0 in v);
+let arg_notes_reset = fn (u: unit) ->
+  let _ = vec_set arg_notes 0 0 in vec_set arg_notes 1 0;
+let arg_empty_set = fn (u: unit) -> vec_set arg_notes 0 1;
+let arg_empty_take = fn (u: unit) ->
+  let set9 = vec_get arg_notes 0 == 1 in let _ = (if set9 then vec_set arg_notes 0 0 else ()) in set9;
+let arg_splat_has = fn (id: int) -> vec_get arg_notes 1 == id;
+let arg_splat_any = fn (u: unit) -> vec_get arg_notes 1 > 0;
+let arg_splat_note = fn (id: int) ->
+  let _ = vec_set arg_notes 1 id in vec_set arg_notes 2 0;
+let arg_splat_forget = fn (u: unit) -> vec_set arg_notes 1 0;
+let arg_splat_keep = fn (u: unit) -> vec_get arg_notes 2 == 1;
+let arg_splat_mark_keep = fn (u: unit) -> vec_set arg_notes 2 1;
+// Anonymous-rest source provenance is independent of keyword origin:
+// suffix length, spread length, binder-only pending source, current source.
+// Source 0 is inactive, a positive handle names an Array, -1 is *nil and
+// -2 refuses borrowing. The active source is manually marked by GC.
+let anon_splat_tail = (let v = vec_new () in let _ = vec_push v 0 in
+                       let _ = vec_push v 0 in let _ = vec_push v 0 in
+                       let _ = vec_push v 0 in v);
+let anon_splat_forget = fn (u: unit) ->
+  if vec_get anon_splat_tail 3 == 0 then () else vec_set anon_splat_tail 3 0;
 // The DEFAULT VISIBILITY for top-level `def`s. A bare `public` / `private` at
 // the top level is a MODE, not a call on names -- language/fixtures/def.rb
 // switches it with a bare `public` and the spec then asks Object for the
@@ -2248,6 +3248,10 @@ let kwarg_marks =
 // and is cleared when a method without keyword parameters absorbs it.
 let r2k_marks = (let t = map_new () in let _ = map_compact t in t);
 let mark_kw = fn (id: int) -> let _ = map_set kwarg_marks (str_of_int id) VNil in ();
+// A completed fresh call-site packet can become a named keyword rest.
+// Borrowed/forwarded packets keep VNil; the same existing origin map owns
+// this bit, with no additional root or counter.
+let mark_kw_fresh = fn (id: int) -> map_set kwarg_marks (str_of_int id) (VBool true);
 let is_kw_hash = fn (v: Val) -> match v with VHsh id -> map_has kwarg_marks (str_of_int id) | _ -> false;
 // methods marked `ruby2_keywords` (by defining owner and method name): a trailing `key:` hash they
 // receive into *args keeps its kwarg mark instead of being demoted, so a later
@@ -2307,7 +3311,9 @@ let gc_cenv0 = map_new ();
 let gc_hold = map_new ();
 // iter_held's values (main.mere), by a number drawn for each walk: a root
 // like gc_hold, with an Int key, so a walk builds no key string
-let gc_iter_hold = map_new ();
+// Scoped roots churn on block conversion too. Own their storage from birth
+// so GC can reclaim deleted copies rather than pinning them in __heap.
+let gc_iter_hold = (let t = map_new () in let _ = map_compact t in t);
 let gc_iter_hold_n = vec_new ();
 let _ = vec_push gc_iter_hold_n 0;
 let bind_store = map_new ();
@@ -2368,6 +3374,9 @@ let include_defaults_cache =
    // Slots2/3 cache the permanent Object metaclass's include lookup.
    let _ = vec_push v (0 - 1) in
    let _ = vec_push v 0 in
+   // Slot4 stays set after the first Module-subclass backing is installed.
+   // Ordinary hooks can use their original lookup until that protocol exists.
+   let _ = vec_push v 0 in
    let _ = vec_compact v in
    v);
 let mro_anc = (let t = map_new () in let _ = map_compact t in t);  // cls -> its linearized ancestors // (its own arena: gc_churn_bytes, note 270)
@@ -2410,6 +3419,20 @@ let mro_next_epoch = fn () ->
   let n = vec_get mro_gen 2 + 1 in
   let _ = vec_set mro_gen 2 n in n;
 let mro_bump = fn () -> vec_set mro_gen 0 (mro_next_epoch ());
+// (group_by's question, whether a program has a Hash#default of its own,
+//  answered once per epoch: [the epoch it was asked at, 1 / 0])
+let gb_dflt_memo = (let v = vec_new () in let _ = vec_push v (0 - 1) in let _ = vec_push v 0 in v);
+// The tables a method's record reads (mrec_get, note 560 A) are written
+// through these: each write moves the epoch, so no record read before it is
+// taken for one read after. (Most writes come with a method table's change,
+// which moves it anyway; a Method that holds its definition puts its rows
+// back without one.)
+let mrec_set_ss = fn t -> fn (k: str) -> fn (v: str) -> let _ = mro_next_epoch () in map_set t k v;
+let mrec_del_ss = fn t -> fn (k: str) -> let _ = mro_next_epoch () in map_delete t k;
+let mrec_set_si = fn t -> fn (k: str) -> fn (v: int) -> let _ = mro_next_epoch () in map_set t k v;
+let mrec_del_si = fn t -> fn (k: str) -> let _ = mro_next_epoch () in map_delete t k;
+let mrec_set_sv = fn t -> fn (k: str) -> fn (v: Val) -> let _ = mro_next_epoch () in map_set t k v;
+let mrec_del_sv = fn t -> fn (k: str) -> let _ = mro_next_epoch () in map_delete t k;
 let mro_now = fn () -> vec_get mro_gen 0;
 // (only a name mro_local_name accepts ever gets a local epoch -- see
 //  mro_lookup_enter and mro_bump_class -- so any other name is the global
@@ -2446,6 +3469,12 @@ let mro_bump_class = fn (c: str) ->
 // the generation at which Integer's operators were last found to be the
 // builtins (slot 0), the answer (slot 1), and whether there is one (slot 2):
 // see int_ops_plain
+// Numeric comparison overrides, invalidated with method-table generation.
+// Only integer counters are cached; no Ruby receiver or closure is retained.
+let numeric_cmp_st =
+  (let v = vec_new () in
+   let _ = vec_push v (0 - 1) in
+   let _ = vec_push v 0 in v);
 let int_fast_st =
   (let v = vec_new () in
    let _ = vec_push v 0 in
@@ -2773,13 +3802,16 @@ let pos_name_id = fn (s: str) ->
         let _ = vec_push pos_names s in
         let _ = map_set pos_name_ids s i in
         i);
-let cur_meth_set = fn (s: str) ->
-  let i = (if map_has meth_name_ids s then map_get meth_name_ids s
-           else (let n = vec_get meth_name_next 0 in
-                 let _ = vec_set meth_name_next 0 (n + 1) in
-                 let _ = map_set meth_names n s in
-                 let _ = map_set meth_name_ids s n in n)) in
-  vec_set cur_fm 1 i;
+// (a method label's number in meth_names, given one the first time it is
+//  asked: cur_meth_set, and a method's record, which keeps its label's --
+//  mrec_build -- so that a call sets it with no hashing)
+let meth_name_id = fn (s: str) ->
+  if map_has meth_name_ids s then map_get meth_name_ids s
+  else (let n = vec_get meth_name_next 0 in
+        let _ = vec_set meth_name_next 0 (n + 1) in
+        let _ = map_set meth_names n s in
+        let _ = map_set meth_name_ids s n in n);
+let cur_meth_set = fn (s: str) -> vec_set cur_fm 1 (meth_name_id s);
 // ⚠ A NAME-MEMBERSHIP TEST IS A SET LOOKUP, NOT A CHAIN OF COMPARISONS. These
 // three predicates ran 23-24 `str_eq` against literals, once per dispatch, and
 // the answer for almost every name is "no" -- so almost every call paid all 24.
@@ -3077,8 +4109,9 @@ let ns_modmeth = name_set "modmeth";
 let map_set_s = fn tbl -> fn (k: str) -> fn (v: str) ->
   if map_has tbl k && str_eq (map_get tbl k) v then () else map_set tbl k v;
 // the same, for a table keyed by an INT. The call-stack tables (call_names_s,
-// call_files_s, call_meths_s, call_lines, live_frames) are keyed by the call
-// DEPTH or a frame id, and they were keyed by its decimal spelling: nine
+// call_lines, live_frames; and call_file_ids, call_meth_ids, which keep
+// numbers) are keyed by the call DEPTH or a frame id, and they were keyed by
+// its decimal spelling: nine
 // `str_of_int` per method call, each one an asprintf. That was the single
 // largest cost in a dispatch-heavy program -- 1,207 of 4,600 samples in
 // method_body_flow alone.
@@ -3205,6 +4238,23 @@ let meth_params = map_new ();   // "cls#name" -> the Array of parameter names
 // Keeping the fields together avoids hashing and copying three prefixed owner
 // keys for every anonymous method, and lets the collector scan its owner once.
 let meth_src = map_new ();
+// Compact Prism call metadata belongs to the method, never to its defining
+// scope. The AST keeps ordinary text; the installed row keeps one Ruby String.
+// Aliases/snapshots share it and the class sweep drops it with its owner.
+let meth_eval_nodes = map_new ();
+let eval_node_parse = map_new ();
+// A recorded backtrace String retains only the compact metadata of that frame.
+// This is a weak-key side table: marking a live String follows its value;
+// sweeping that String removes the row before a handle can be reused.
+let bt_eval_nodes = map_new ();
+let eval_node_frame_key = "__node_info" ++ chr 1;
+let rec meth_node_text = fn (body: Stmt list) ->
+  match body with
+  | Cons (SNodeIds text, _) -> text
+  | Cons (SFile _, rest) -> meth_node_text rest
+  | Cons (SLine _, rest) -> meth_node_text rest
+  | Cons (SLineQ _, rest) -> meth_node_text rest
+  | _ -> "";
 let meth_source_get = fn (key: str) -> fn (field: int) ->
   if map_has meth_src key then
     (let (line, file, last, flags) = map_get meth_src key in
@@ -3215,6 +4265,7 @@ let meth_source_get = fn (key: str) -> fn (field: int) ->
 let meth_source_has = fn (key: str) -> fn (field: int) ->
   match meth_source_get key field with VNil -> false | _ -> true;
 let meth_source_set = fn (key: str) -> fn (field: int) -> fn (value: Val) ->
+  let _ = mro_next_epoch () in
   let (line, file, last, flags) = (if map_has meth_src key then map_get meth_src key else (VNil, VNil, VNil, VNil)) in
   map_set meth_src key (if field == 0 then (value, file, last, flags)
                        else if field == 1 then (line, value, last, flags)
@@ -3228,6 +4279,26 @@ let meth_source_delete = fn (key: str) -> fn (field: int) ->
 // "cls#name" -> 1 for a method the prelude wrote: ruby's C method, which has
 // no `$~` of its own -- it matches into its caller's (see rx_cfunc_frame)
 let meth_cfn = map_new ();
+// A METHOD'S RECORD (note 560, A): what a call of the method "Class#name"
+// reads of the tables above -- its alias's source and origin, its cref, its
+// class-variable class, its nesting, its parameters' Array, whether C runs
+// it, whether define_method made it, its first and last line -- read once
+// and kept, with the texts the frame is given (frame_text) and its label.
+// It holds while no method table has moved since (mro_gen's epoch, slot 2:
+// every method defined, removed or aliased moves it), kept by "Class#name"
+// in mrec_gen; the record itself is written again only when it differs.
+// MERE_RUBY_MREC_CHECK=1 reads the tables at every call too and stops on a
+// difference (mrec_check_on: -1 not asked yet, 0 off, 1 on).
+let mrec_tab = map_new ();
+let mrec_gen = map_new ();
+// (...and a top-level method's, by its name: call_method)
+let mrec_ttab = map_new ();
+let mrec_tgen = map_new ();
+let mrec_check_on = (let v = vec_new () in let _ = vec_push v (0 - 1) in v);
+// (records written again with different contents since the collector last
+//  compacted the two tables: what each leaves behind in their arenas until
+//  then -- gc_sweep_classes)
+let mrec_dirty = (let v = vec_new () in let _ = vec_push v 0 in v);
 // a method's name without its owner: "K#m", "self.m", "o.m" are all "m"
 let def_bare_name = fn (k: str) ->
   let rec from = fn (i: int) -> fn (st: int) ->
@@ -3241,17 +4312,17 @@ let stamp_named_meth_src = fn (key: str) -> fn (name: str) ->
   let last = (if map_has def_end_lines site then map_get def_end_lines site else meth_source_get key 2) in
   let endless = (if map_has def_end_lines ("~" ++ site) then VInt 1 else VNil) in
   let f = cur_file () in
-  let _ = (if str_len f > 10 && str_eq (substring f 0 10) "<internal:" then map_set meth_cfn key 1
-           else if map_has meth_cfn key then map_delete meth_cfn key else ()) in
+  let _ = (if str_len f > 10 && str_eq (substring f 0 10) "<internal:" then mrec_set_si meth_cfn key 1
+           else if map_has meth_cfn key then mrec_del_si meth_cfn key else ()) in
   // ⚠ a NEW definition is no alias: what an alias recorded under this key --
   //   the name it was made from, the class its super resumes above -- is the
   //   old entry's, and a def over it kept them, so `alias saved example;
   //   alias example saved; def example = super` searched for `saved` (issue
   //   #124). A Method that captured the old entry keeps its own snapshot
   //   (msnap_save), so only this key's rows go.
-  let _ = (if map_has alias_srcname key then map_delete alias_srcname key else ()) in
-  let _ = (if map_has alias_origin key then map_delete alias_origin key else ()) in
-  map_set meth_src key (VInt line, frame_text f, last, endless);
+  let _ = (if map_has alias_srcname key then mrec_del_ss alias_srcname key else ()) in
+  let _ = (if map_has alias_origin key then mrec_del_ss alias_origin key else ()) in
+  (let _ = mro_next_epoch () in map_set meth_src key (VInt line, frame_text f, last, endless));
 let stamp_meth_src = fn (key: str) -> stamp_named_meth_src key (def_bare_name key);
 // the definition site of one method is the definition site of another when
 // the second was made FROM the first (an alias, or a define_method given a
@@ -3270,7 +4341,7 @@ let copy_dm_tbl = fn t -> fn (dst: str) -> fn (src: str) ->
 // installs it is not where it was defined.
 let stamp_meth_src_proc = fn (key: str) -> fn (pk: str) ->
   let _ = meth_source_delete key 4 in
-  let _ = (if map_has meth_cfn key then map_delete meth_cfn key else ()) in
+  let _ = (if map_has meth_cfn key then mrec_del_si meth_cfn key else ()) in
   if proc_source_has pk && proc_source_has ("f" ++ pk)
   then (let _ = meth_source_set key 0 (proc_source_get pk) in
         meth_source_set (key) 1 (proc_source_get ("f" ++ pk)))
@@ -3409,6 +4480,7 @@ let store_proc = fn (k: str) -> fn entry ->
   let rec ol9 = fn (b9: Stmt list) -> (match b9 with
                                        | Cons (SLine n9, _) -> (if n9 < 0 then blk_line_of n9 else 0)
                                        | Cons (SFile _, t9) -> ol9 t9
+                                       | Cons (SNodeIds _, t9) -> ol9 t9
                                        | Cons (st9, t9) -> (if dflt_prologue_stmt st9 then ol9 t9 else 0)
                                        | _ -> 0) in
   let ln9 = ol9 body in
@@ -3482,6 +4554,61 @@ let lv_set = fn env -> fn (n: str) -> fn (v: Val) ->
 // module's refinements, including the ones refined after it; see do_refine).
 // Detached immutable entries preserve the exact active table without
 // allocating an unpooled Map for every class body. Most bodies save Nil.
+// A FRAME'S HEAD (note 560, B): the entries a call writes into its frame for
+// the frame itself -- its self, the method it runs and the class it was
+// defined in, its cref and nesting, its arguments and parameters, its id --
+// are read and written through these, so that where they
+// are kept can change in one place (step 3: an area of the frame's own,
+// note 560 section 7). Today they are the frame's Map entries, as before.
+// One function a key and a use (fh_<key>_<use>), each naming its key as a
+// literal: a name fetched from a table at run time cost a call about 190
+// instructions (its hash, which a literal has ready).
+let fh_args_lv_get = fn env -> lv_get env "__args";
+let fh_args_set = fn env -> fn (v: Val) -> map_set env "__args" v;
+let fh_callee_get = fn env -> map_get env "__callee";
+let fh_callee_has = fn env -> map_has env "__callee";
+let fh_callee_lv_get = fn env -> lv_get env "__callee";
+let fh_callee_lv_has = fn env -> lv_has env "__callee";
+let fh_callee_set = fn env -> fn (v: Val) -> map_set env "__callee" v;
+let fh_cref_lv_get = fn env -> lv_get env "__cref";
+let fh_cref_lv_has = fn env -> lv_has env "__cref";
+let fh_cref_set = fn env -> fn (v: Val) -> map_set env "__cref" v;
+let fh_cvcls_lv_get = fn env -> lv_get env "__cvcls";
+let fh_cvcls_lv_has = fn env -> lv_has env "__cvcls";
+let fh_cvcls_set = fn env -> fn (v: Val) -> map_set env "__cvcls" v;
+let fh_defcls_get = fn env -> map_get env "__defcls";
+let fh_defcls_has = fn env -> map_has env "__defcls";
+let fh_defcls_lv_get = fn env -> lv_get env "__defcls";
+let fh_defcls_lv_has = fn env -> lv_has env "__defcls";
+let fh_defcls_set = fn env -> fn (v: Val) -> map_set env "__defcls" v;
+let fh_defidx_lv_get = fn env -> lv_get env "__defidx";
+let fh_defidx_lv_has = fn env -> lv_has env "__defidx";
+let fh_defidx_set = fn env -> fn (v: Val) -> map_set env "__defidx" v;
+let fh_fid_get = fn env -> map_get env "__fid";
+let fh_fid_has = fn env -> map_has env "__fid";
+let fh_fid_lv_get = fn env -> lv_get env "__fid";
+let fh_fid_lv_has = fn env -> lv_has env "__fid";
+let fh_fid_set = fn env -> fn (v: Val) -> map_set env "__fid" v;
+let fh_has_blk_lv_get = fn env -> lv_get env "__has_blk";
+let fh_has_blk_lv_has = fn env -> lv_has env "__has_blk";
+let fh_has_blk_set = fn env -> fn (v: Val) -> map_set env "__has_blk" v;
+let fh_meth_get = fn env -> map_get env "__meth";
+let fh_meth_has = fn env -> map_has env "__meth";
+let fh_meth_lv_get = fn env -> lv_get env "__meth";
+let fh_meth_lv_has = fn env -> lv_has env "__meth";
+let fh_meth_set = fn env -> fn (v: Val) -> map_set env "__meth" v;
+let fh_nest_lv_get = fn env -> lv_get env "__nest";
+let fh_nest_lv_has = fn env -> lv_has env "__nest";
+let fh_nest_set = fn env -> fn (v: Val) -> map_set env "__nest" v;
+let fh_params_lv_get = fn env -> lv_get env "__params";
+let fh_params_lv_has = fn env -> lv_has env "__params";
+let fh_params_set = fn env -> fn (v: Val) -> map_set env "__params" v;
+let fh_self_get = fn env -> map_get env "self";
+let fh_self_has = fn env -> map_has env "self";
+let fh_self_lv_get = fn env -> lv_get env "self";
+let fh_self_lv_has = fn env -> lv_has env "self";
+let fh_self_lv_set = fn env -> fn (v: Val) -> lv_set env "self" v;
+let fh_self_set = fn env -> fn (v: Val) -> map_set env "self" v;
 let ref_save_active = fn (u: unit) ->
   if map_len ref_active == 0 then (Nil : (str * Val) list)
   else region RFSAVE {
@@ -3682,10 +4809,8 @@ let next_fid = fn () ->
   n + 1;
 let proc_home = (let t = map_new () in let _ = map_compact t in t);  // str(proc id) -> VInt home-frame-id // (its own arena from birth, compacted by the sweep: note 300)
 let pending_home = map_new ();  // single slot: home fid of a &proc being passed as a block
-// "e": the argument list just evaluated passed keywords that came to nothing
-// (`**{}`, an empty ruby2_keywords hash), which ruby still counts as keywords
-// given; run_block takes it for the block it starts (bind_block_params)
-let blk_kwp = map_new ();
+// arg_notes slot 0 records keywords that came to nothing (`**{}` or an
+// empty ruby2_keywords Hash). run_block consumes it for auto-splat binding.
 let live_frames = map_new ();   // fid -> 1 while that method frame is on the stack
 // callcc's re-entry (note 541 round 14). Off until `require "continuation"`
 // (cont_on is a slot, read on every call: cont_invoke). While on, each call of
@@ -3773,6 +4898,89 @@ let tcp_buf = map_new ();
 let tcp_arena = fn () ->
   if map_has tcp_buf "p" then (match map_get tcp_buf "p" with VInt p -> p | _ -> 0)
   else (let p = mem_alloc 65536 in let _ = map_set tcp_buf "p" (VInt p) in p);
+// THE WHOLE OF WHAT A PATH GIVES. read_file takes a regular file's size and
+// reads that many bytes, which is right for a file on a disk and wrong for
+// everything that gives bytes without having a size: /proc/self/status (a
+// regular file of size 0, read as ""), a pipe or a terminal behind
+// /dev/stdin or /dev/fd/N (no size and no seek: read_file failed, and some of
+// the paths that used it died). ruby reads them all to end of file. So does
+// this: read_file for a regular file with a size, and a descriptor read until
+// it gives nothing for the rest.
+let read_path_whole = fn (path: str) ->
+  // (the stat is asked directly: file_stat answers non-zero for a path it
+  //  cannot stat, and read_file then refuses it as before. Wrapped in a
+  //  try_or it cost a seventh of a loop of small File.reads.)
+  let sized = file_stat path == 0
+              && bit_and (file_stat_field 2) 61440 == 32768 && file_stat_field 7 > 0 in
+  if sized then read_file path
+  else
+    (let fd = fd_open path "r" 0 in
+     if fd < 0 then read_file path
+     else
+       // (the StrBuf in a region of its own, which hands out only the text: one
+       //  made outside a region block is the default region's, which nothing
+       //  gives back, so every read of a pipe or a /proc file kept a buffer of
+       //  what it read for the rest of the run)
+       region READ_PATH_WHOLE_B {
+       (let b = strbuf_new () in
+        let p = tcp_arena () in
+        let rec go = fn (u: unit) ->
+          (let n = fd_read fd p 65536 in
+           if n > 0 then (let _ = strbuf_push b (mem_to_str p n) in go ()) else ()) in
+        let _ = go () in
+        let _ = fd_close fd in
+        strbuf_to_str b) });
+// ...and only `limit` bytes from `off`, for a read with a length: a
+// character device has no end (/dev/zero, /dev/urandom), so reading to it
+// never stopped. The descriptor is SEEKED to the offset, as ruby's read
+// seeks: reading the offset's bytes and dropping them read 1 TiB for
+// `File.read("/dev/urandom", 0, 2**40)` (review, Major). A read stops at the
+// limit or the end, whichever comes first. The first of the pair is 0, or the
+// open's errno when it failed (review: an unreadable file answered nil, and a
+// length of 0 "" without trying to open it), or -1 when the seek is refused
+// (ESPIPE: the caller refuses a FIFO before this, by its stat). A limit of 0
+// opens and seeks, and reads nothing.
+let read_path_at = fn (path: str) -> fn (off: int) -> fn (limit: int) ->
+  let fd = fd_open path "r" 0 in
+  if fd < 0 then (let e9 = fd_last_errno () in ((if e9 > 0 then e9 else 13), ""))
+  else if off > 0 && fd_seek fd off 0 < 0 then (let _ = fd_close fd in (0 - 1, ""))
+  else
+    // (the StrBuf in a region of its own, as read_path_whole's: the region
+    //  hands out only the text, and the pair is made outside it)
+    (let got9 = region READ_PATH_AT_B {
+       (let b = strbuf_new () in
+        let p = tcp_arena () in
+        let rec go = fn (have: int) ->
+          (if have >= limit then ()
+           else
+             (let want = (if limit - have > 65536 then 65536 else limit - have) in
+              let n = fd_read fd p want in
+              if n > 0 then (let _ = strbuf_push b (mem_to_str p n) in go (have + n)) else ())) in
+        let _ = go 0 in
+        let _ = fd_close fd in
+        strbuf_to_str b) } in
+     (0, got9));
+// A FILE OBJECT OVER SUCH A PATH reads it once. A File here is a path and a
+// position, and every read opens the path again at the position -- the line
+// reader reads ahead and seeks back over what it did not use. A pipe (or
+// /dev/fd/N of one) gives its bytes once, so the second line was gone; a
+// /proc file read as "". The first read of a pipe, or of a regular file of
+// size 0 that has bytes after all, keeps them on the object (__f_whole), and
+// every read, seek and eof? of it reads that. A regular file that is really
+// empty is not kept (a Tempfile written later, a log followed as it grows),
+// and neither is a character device (/dev/zero has no end to read to).
+let file_obj_stream = fn ivars -> fn (id: int) -> fn (path: str) ->
+  match iv_get_or ivars id "__f_whole" VNil with
+  | VStr h -> (true, sget h)
+  | VBool _ -> (false, "")
+  | _ ->
+    (let kind = (if file_stat path == 0 then bit_and (file_stat_field 2) 61440 else 0) in
+     let size = (if kind == 32768 then file_stat_field 7 else 0 - 1) in
+     if kind == 4096 || (kind == 32768 && size == 0) then
+       (let c = read_path_whole path in
+        if kind == 4096 || str_len c > 0 then (let _ = iv_set ivars id "__f_whole" (mkstr c) in (true, c))
+        else (false, ""))
+     else (let _ = iv_set ivars id "__f_whole" (VBool false) in (false, "")));
 
 
 // ⚠ STANDARD INPUT IS READ AS IT ARRIVES, one read(2) at a time, into the
@@ -3914,13 +5122,12 @@ let mode_writable = fn (m: str) ->
 //   shape. ruby prints "..." on re-entry, which is what the spec's regexp
 //   matches. The flag is cleared by raise_exc / raise_exc_iv, because a raise
 //   is the one thing that unwinds out of an inspect without returning.
-// The encoding of the format String that sprintf / String#% is running
-// (slot "v"); %c needs it to turn a codepoint into bytes. Saved and restored
-// around each format, since a #to_s run by one format may format another.
-let fmt_enc_cur = map_new ();
-// "k": the name a `%<name>` directive being read has already taken (a second
-// one in the same directive is "named<k2> after <k>")
-let fmt_named_cur = map_new ();
+// Formatting scratch storage is reused after every normal or exceptional
+// return. Busy slots remain separate across nested and interleaved calls.
+// Each slot holds result encoding, prefix, format encoding, named key and
+// its presence flag. Free slots retain no output or format text.
+let fmt_state_pool = vec_new ();
+let fmt_state_busy = vec_new ();
 // an object whose #inspect is being asked by `super` from the program's own:
 // inspect_w answers the builtin text for it (keyed by the object's id)
 let insp_super = map_new ();
@@ -4077,7 +5284,7 @@ let rx_gbodies = (let t = map_new () in let _ = map_compact t in t);  // (its ow
 let rx_prog_names = map_new ();
 // the cache key of the pattern currently being matched, so the MatchData it
 // publishes can name its groups.
-let rx_cur = map_new ();
+let rx_cur = (let t = map_new () in let _ = map_compact t in t);  // (its own arena, compacted by the collector)
 // The line of the literal the last check of queued regexp literals refused
 // (rx_check_go), 0 when it refused none: the line a required file's, or an
 // eval's, SyntaxError says for a literal only the regexp engine refuses. A
@@ -4543,6 +5750,9 @@ let vm_tail_name = map_new ();
 //  :call is the VM's to fire there, not run_meth's on the way in:
 //  vm_late_call, vm_body_late)
 let vm_late_ids = map_new ();
+// Whether a program can throw the VM's jump signal (vm_jump): by id, its
+// generation * 4 plus 1 (it cannot) or 2 (it can) -- vm_may_jump
+let vm_jump_memo = map_new ();
 // A program's id: one given back (vm_free) or a new one. Its instructions are
 // its tree's (vm_tree_put); until they are there it has none.
 let vm_slot = fn (u: unit) ->
@@ -4731,8 +5941,13 @@ let load_ctx = (let t = map_new () in let _ = map_compact t in t);  // (its own 
 // where execution is: the line of the statement being run (0 = not known, e.g.
 // inside a body that was synthesised rather than parsed).
 let call_names_s = map_new ();
-let call_files_s = map_new ();
-let call_meths_s = map_new ();
+// the file and the method a call was made from, per call depth: their numbers
+// in pos_names and meth_names (cur_fm's two slots), kept as they were when
+// the call was made and put back when it returns (cur_file_back,
+// cur_meth_back) -- the names themselves were compared and hashed again at
+// every call (note 560, C). call_file_at reads one back as a name.
+let call_file_ids = map_new ();
+let call_meth_ids = map_new ();
 // the method the innermost frame is running ("" at the top level)
 let cur_meth = fn () -> map_get meth_names (vec_get cur_fm 1);
 // The label ruby writes in a frame. Through 3.3 it was the method alone, so
@@ -5487,7 +6702,8 @@ let mro_note_mixins = fn (names: str) ->
 // box wrote, and the includes' and prepends' values. bx_val (constants,
 // globals) and bx_meth (methods): "v<kind><box>\1<key>" -> the box's own
 // value, "u<kind><box>\1<key>" -> the master's where it had one. The kinds:
-// constants (c), globals (g), methods (m), includes (i), prepends (p).
+// constants (c), globals (g), methods (m), compact method node data (n),
+// includes (i), prepends (p). Node data shares the method row's journal lifetime.
 // ⚠ SIX `let`s, no tuples: each top-level binding is a level of nesting in
 //   the emitted C, a tuple's elements are one level EACH, and the build
 //   passes 1024 (tools/bracket_depth_check.sh -- this round met it twice).
@@ -5578,11 +6794,14 @@ and bx_note_al = fn (k: str) ->
   else ()
 and bx_note_gvar = fn (slot: str) -> if bx_writing () then bx_note globals bx_val "g" slot else ()
 and bx_note_meth = fn (k: str) ->
-  if bx_writing () && bx_master_cls (bx_key_cls k) then bx_note meths_g bx_meth "m" k else ()
+  if bx_writing () && bx_master_cls (bx_key_cls k) then
+    (let _ = bx_note meths_g bx_meth "m" k in
+     bx_note meth_eval_nodes bx_val "n" k)
+  else ()
 and bx_note_inc = fn (k: str) -> if bx_writing () && bx_master_cls k then bx_note includes bx_str "i" k else ()
 and bx_note_pre = fn (k: str) -> if bx_writing () && bx_master_cls k then bx_note prepends bx_str "p" k else ()
 // (a method key changing hands drops its parameter-name memo, as a write does)
-and bx_meth_memo = fn (b: int) -> bx_walk "m" b (fn (k: str) -> map_delete meth_params k)
+and bx_meth_memo = fn (b: int) -> bx_walk "m" b (fn (k: str) -> mrec_del_sv meth_params k)
 and bx_switch = fn (b: int) ->
   let l = vec_get box_st 2 in
   if l == b then () else
@@ -5593,6 +6812,7 @@ and bx_switch = fn (b: int) ->
               let _ = bx_out autoloads bx_val "a" l in
               let _ = bx_out globals bx_val "g" l in
               let _ = bx_out meths_g bx_meth "m" l in
+              let _ = bx_out meth_eval_nodes bx_val "n" l in
               let _ = bx_out includes bx_str "i" l in
               let _ = bx_out prepends bx_str "p" l in
               bx_meth_memo l)) in
@@ -5601,6 +6821,7 @@ and bx_switch = fn (b: int) ->
               let _ = bx_in autoloads bx_val "a" b in
               let _ = bx_in globals bx_val "g" b in
               let _ = bx_in meths_g bx_meth "m" b in
+              let _ = bx_in meth_eval_nodes bx_val "n" b in
               let _ = bx_in includes bx_str "i" b in
               let _ = bx_in prepends bx_str "p" b in
               bx_meth_memo b)) in
@@ -5611,7 +6832,7 @@ and box_set = fn (b: int) ->
   let _ = vec_set box_st 1 b in
   if vec_get box_st 0 == 1 then bx_switch b else ()
 // ...and a call's box comes back with its file when the call returns: the
-// depth's box is kept beside call_files_s (box_put / box_take), and the
+// depth's box is kept beside call_file_ids (box_put / box_take), and the
 // frames that save a file in a local save the box with it (box_back)
 and box_put = fn (d: int) -> if vec_get box_st 0 == 1 then map_set call_box d (vec_get box_st 1) else ()
 and box_take = fn (d: int) -> if vec_get box_st 0 == 1 && map_has call_box d then box_set (map_get call_box d) else ()
@@ -5626,6 +6847,21 @@ and cur_file_set = fn (s: str) ->
      let _ = box_set (int_of_str (substring s 1 j)) in
      vec_set cur_fm 0 (pos_name_id (substring s (j + 1) (str_len s))))
   else vec_set cur_fm 0 (pos_name_id s);
+// the file a call at depth d was made from, as a name ("" when none)
+let call_file_at = fn (d: int) ->
+  if map_has call_file_ids d then vec_get pos_names (map_get call_file_ids d) else "";
+// ...and the two put back when the call at depth d returns. (A file name
+// kept with its box's mark would go through cur_file_set, which enters the
+// box -- a guard: cur_file_set takes the mark off before pos_name_id, so
+// pos_names holds none today, and the branch is not expected to run.)
+let cur_file_back = fn (d: int) ->
+  if map_has call_file_ids d then
+    (let i = map_get call_file_ids d in
+     let s = vec_get pos_names i in
+     if str_len s > 2 && str_starts_with s chr1_s then cur_file_set s else vec_set cur_fm 0 i)
+  else cur_file_set "";
+let cur_meth_back = fn (d: int) ->
+  if map_has call_meth_ids d then vec_set cur_fm 1 (map_get call_meth_ids d) else cur_meth_set "";
 let set_inc = fn (k: str) -> fn (v: str) ->
   let _ = bx_note_inc k in
   let _ = mro_note_mixins v in let _ = class_sng_note k in let _ = mro_bump_class k in map_set includes k v;
@@ -5698,11 +6934,32 @@ let snap_meths = map_new ();     // "cls#name\5<B>" -> the body it had before B
 let snap_bounds = map_new ();    // "cls#name" -> "B1;B2;..." ascending
 let msnap_inst = map_new ();     // "cls#name" -> 1 while msnap_with has a copy installed
 let msnap_key = fn (k: str) -> fn (b: int) -> k ++ chr 5 ++ str_of_int b;
+// The first saved-definition boundary above an object's original era.
+// Shared by Method dispatch and the collector's conditional snapshot edge.
+let msnap_bound_above = fn (bs: str) -> fn (era: int) ->
+  // Bounds are sorted decimal tokens. Search their byte interval instead of
+  // splitting and linearly scanning the entire history for each live Method
+  // at GC: retaining N different definitions must not require N*N tokens.
+  let rec search = fn (lo: int) -> fn (hi: int) ->
+    if lo >= hi then 0 - 1 else
+    (let rec start = fn (i: int) ->
+       if i <= lo || str_eq (char_at bs (i - 1)) ";" then i else start (i - 1) in
+     let at = start (lo + (hi - lo) / 2) in
+     let rec finish = fn (i: int) ->
+       if i >= hi || str_eq (char_at bs i) ";" then i else finish (i + 1) in
+     let stop = finish at in
+     let bound = int_of_str (substring bs at stop) in
+     if bound > era then
+       (if at == lo then bound else
+        (let earlier = search lo at in if earlier < 0 then bound else earlier))
+     else search (stop + 1) hi) in
+  search 0 (str_len bs);
 let msnap_copy = fn t -> fn (dst: str) -> fn (src: str) ->
   if map_has t src then map_set t dst (map_get t src) else if map_has t dst then map_delete t dst else ();
 // the per-definition tables, k's entries copied to dst (meths' own entry is
 // the caller's: the table reaches set_meth as an argument)
 let msnap_copy_tables = fn (dst: str) -> fn (k: str) ->
+  let _ = msnap_copy meth_eval_nodes dst k in
   let _ = msnap_copy dm_captured dst k in
   let _ = msnap_copy dm_closenv dst k in
   let _ = msnap_copy dm_had_blk dst k in
@@ -5767,7 +7024,15 @@ let note_reflection_protocol = fn (key: str) ->
   then vec_set reflection_protocol_changed 0 1 else ();
 // All primary method writes, including raw singleton copies, mark their arena.
 let store_meth = fn tbl -> fn (key: str) -> fn (value: Meth) ->
+  // Journal the old method and its frozen metadata before either is replaced.
+  // Box switching only swaps existing values; it allocates no Ruby objects.
   let _ = bx_note_meth key in
+  let text = (match value with Meth (_, _, body) -> meth_node_text body) in
+  let _ = (if str_eq text "" then
+             (if map_len meth_eval_nodes > 0 && map_has meth_eval_nodes key then map_delete meth_eval_nodes key else ())
+           else (let data = mkstr text in
+                 let _ = (match data with VStr h -> map_set str_frozen h 1 | _ -> ()) in
+                 map_set meth_eval_nodes key data)) in
   let _ = note_refinement_method_name key in
   let _ = note_reflection_protocol key in
   let _ = vec_set method_store_dirty 0 1 in map_set tbl key value;
@@ -5818,6 +7083,7 @@ let ast_reader_canon = fn (b: str) -> fn (v: Meth) ->
        | Cons (SLine _, t) -> one t seen
        | Cons (SLineQ _, t) -> one t seen
        | Cons (SFile _, t) -> one t seen
+       | Cons (SNodeIds _, t) -> one t seen
        | Cons (SExpr (EMethod (ESelf, n, Nil)), t) -> (if seen then false else (if str_eq n ("__nd_" ++ b) then one t true else false))
        | Cons (SReturn (EMethod (ESelf, n, Nil)), t) -> (if seen then false else (if str_eq n ("__nd_" ++ b) then one t true else false))
        | _ -> false in
@@ -5868,7 +7134,7 @@ let set_meth = fn tbl -> fn (k: str) -> fn (v: Meth) ->
            if str_len b == 0 then ()
            else if map_has sym_all b then (match map_get sym_all b with VBool _ -> map_set sym_all b VNil | _ -> ())
            else map_set sym_all b VNil) in
-  let _ = map_delete meth_params k in store_meth tbl k v;
+  let _ = mrec_del_sv meth_params k in store_meth tbl k v;
 // native_definition_body proves an unobserved anonymous owner, an absent
 // method row and no alias/undef/generated-method or notification-hook state.
 // Retain cache invalidation, owner presence and parameter-cache invalidation.
@@ -5881,14 +7147,15 @@ let set_fresh_meth = fn tbl -> fn (owner: str) -> fn (key: str) -> fn (value: Me
            if str_len b == 0 then ()
            else if map_has sym_all b then (match map_get sym_all b with VBool _ -> map_set sym_all b VNil | _ -> ())
            else map_set sym_all b VNil) in
-  let _ = map_delete meth_params key in store_meth tbl key value;
+  let _ = mrec_del_sv meth_params key in store_meth tbl key value;
 let del_meth = fn tbl -> fn (k: str) ->
   let _ = ast_reader_forget k in
   let _ = capi_note_redef tbl k in
   let _ = bx_note_meth k in
   let _ = vec_set method_store_dirty 0 1 in
   let _ = msnap_save tbl k in
-  let _ = mro_bump () in let _ = map_delete meth_params k in map_delete tbl k;
+  let _ = (if map_len meth_eval_nodes > 0 && map_has meth_eval_nodes k then map_delete meth_eval_nodes k else ()) in
+  let _ = mro_bump () in let _ = mrec_del_sv meth_params k in map_delete tbl k;
 // names declared with `module` (vs `class`) so Module#class differs.
 let modules = map_new ();
 // private methods: "Cls#name" -> present. Checked only on explicit-receiver
@@ -6258,6 +7525,15 @@ let method_store_floor =
 //  arena takes a new block, not with each row: a loop of
 //  `Class.new { def m; end }; GC.start` takes the same time and
 //  instructions as without the force, 1.5 s / 11.6e9 for 1,000 turns)
+// ...and a compaction a pin refused, to be done again where nothing can pin
+// (compact_method_store_at_top). The collector runs off the stack it
+// interrupts, and that stack is pinned by every word on it that looks like a
+// pointer into the arena -- stale ones too, which differ from run to run with
+// the addresses the allocator gave. A store past Mere's small-map rule then
+// waits under the pin until it has doubled again: test_module's
+// complemented_method_entry leak test ended with this arena at 8, 16 or 33 MB
+// depending on the run, and its RSS ratio went with it.
+let method_store_refused = (let v = vec_new () in let _ = vec_push v 0 in let _ = vec_compact v in v);
 let compact_method_store = fn (force: bool) ->
   if vec_get method_store_dirty 0 == 0 then false
   else
@@ -6275,16 +7551,34 @@ let compact_method_store = fn (force: bool) ->
         // become a larger baseline that delays the next real attempt.
         if (if arena_measurable then floor == 0 || after < before else true) then
           (let _ = (if arena_measurable then vec_set method_store_floor 0 after else ()) in
+           let _ = vec_set method_store_refused 0 0 in
            vec_set method_store_floor 1 rows)
-        else ()) else ()) in
+        else vec_set method_store_refused 0 1) else ()) in
      let _ = vec_set method_store_dirty 0 0 in due);
+// A top-level statement boundary of the main program: no call is in flight,
+// the stack running here is not a suspended one the runtime pins for, and
+// nothing on it is in the middle of a method row. A compaction of the method
+// store a pin refused is done here, the next time there is one -- the same
+// for every run, where the collector's own attempts depend on the words left
+// on the stack it interrupted.
+let compact_method_store_at_top = fn (u: unit) ->
+  if vec_get method_store_refused 0 == 0 then ()
+  else
+    (let before = map_bytes meths_g in
+     let _ = map_compact meths_g in
+     let after = map_bytes meths_g in
+     let _ = vec_set method_store_refused 0 0 in
+     if after < before then
+       (let _ = vec_set method_store_floor 0 after in
+        vec_set method_store_floor 1 (map_len meths_g))
+     else ());
 let map_compact_big = fn m -> if map_bytes m > 262144 then map_compact m else ();
 // The spelling is a one-write warning baton, consumed by gvar_write. Its
 // deleted strings must not accumulate in the process-wide default arena.
 let gvar_wname = (let t = map_new () in let _ = map_compact t in t);
 let gc_churn_bytes = fn (u: unit) ->
   capi_bytes () + vec_bytes metadata_methods_cache + vec_bytes method_store_floor + vec_bytes method_store_dirty + vec_bytes include_defaults_cache + vec_bytes core_new_cache + vec_bytes private_new_seen + vec_bytes protected_new_seen + map_bytes gvar_wname +
-  map_bytes meth_name_ids + map_bytes meth_names + vec_bytes meth_name_next +
+  map_bytes gc_iter_hold + map_bytes meth_name_ids + map_bytes meth_names + vec_bytes meth_name_next +
   map_bytes anonymous_classes + map_bytes cls_copy_of + map_bytes method_cores + map_bytes ast_node_pos + map_bytes ast_node_vals + vec_bytes refinement_method_bits + vec_bytes reflection_protocol_changed +
   map_bytes bi_class_name +
   map_bytes bi_owner_memo + map_bytes meth_cfn + map_bytes builtin_alias + map_bytes ie_def_meths + map_bytes hng_store + map_bytes hng_arr_ids + map_bytes hng_prim_ids + map_bytes hng_sng_base
@@ -6317,6 +7611,8 @@ let gc_churn_bytes = fn (u: unit) ->
   + map_bytes rx_gnums + map_bytes rx_gbodies
   + map_bytes arr_pending + map_bytes arr_vc + map_bytes arr_vc_ver + map_bytes arr_vc_len + map_bytes arr_vers + map_bytes lv_up + map_bytes lv_cap + map_bytes lv_capx;
 let gc_churn_compact = fn (already: int) ->
+  // Readers only traverse during marking; no borrowed entry survives here.
+  let _ = map_compact_big gc_iter_hold in
   let _ = map_compact_big gvar_wname in
   let _ = map_compact_big bi_class_name in
   let _ = map_compact_big bi_owner_memo in
@@ -6396,8 +7692,8 @@ let copy_meth_src = fn (dst: str) -> fn (src: str) ->
   let _ = copy_dm_tbl dm_methods dst src in
   let _ = copy_dm_tbl dm_captured dst src in
   let _ = copy_dm_tbl dm_had_blk dst src in
-  let _ = (if map_has meth_cfn src then map_set meth_cfn dst 1
-           else if map_has meth_cfn dst then map_delete meth_cfn dst else ()) in
+  let _ = (if map_has meth_cfn src then mrec_set_si meth_cfn dst 1
+           else if map_has meth_cfn dst then mrec_del_si meth_cfn dst else ()) in
   let _ = (if meth_source_has src 0 && meth_source_has src 1
            // Publish the copied location and sharing flag once. Preserve the
            // destination's end position/endless bit, as the separate writes did.
@@ -6405,8 +7701,8 @@ let copy_meth_src = fn (dst: str) -> fn (src: str) ->
            //  where its :return is fired -- tp_meth_flow)
            then (let last = (if meth_source_has dst 2 then meth_source_get dst 2 else meth_source_get src 2) in
                  let flags = (if meth_source_has dst 3 then 1 else 0) + (if sharing then 2 else 0) in
-                 map_set meth_src dst (meth_source_get src 0, meth_source_get src 1, last,
-                                       if flags == 0 then VNil else VInt flags))
+                 (let _ = mro_next_epoch () in map_set meth_src dst (meth_source_get src 0, meth_source_get src 1, last,
+                                       if flags == 0 then VNil else VInt flags)))
            else (let _ = (if meth_source_has dst 4 then meth_source_delete dst 4 else ()) in
                  if sharing && meth_source_has dst 0 then meth_source_set dst 4 (VInt 1) else ())) in
   // A shared source needs marking only once; repeated Method copies must not
@@ -6439,6 +7735,47 @@ let bi_reg_set = fn (n: str) -> fn (r: Val) -> fn (d: int) ->
   let _ = map_set bi_reg_r 1 p in
   let _ = (if ni >= 0 then map_set bi_reg_r 2 ni else (if map_has bi_reg_r 2 then map_delete bi_reg_r 2 else ())) in
   vec_set bi_reg_d 0 d;
+// A BUILTIN'S OWN CALLS SEE NO REFINEMENT, as a C body's rb_funcall sees
+// none: `[1, 2].sum` adds with Integer's +, `sort` compares with the class's
+// own <=>, whatever the file that called sum or sort has refined. A builtin
+// runs at the depth of the call that entered it (a Ruby method or block it
+// calls runs deeper), so a call asked about while one is registered at the
+// depth now is either that call itself or one the builtin makes.
+let bi_running_here = fn (u: unit) ->
+  let d = vec_get bi_reg_d 0 in
+  d >= 0 && d == cd_get ();
+// is (n, r) the call the running builtin was entered for?
+let bi_reg_is = fn (n: str) -> fn (r: Val) ->
+  map_has bi_reg_n 0 && map_has bi_name_ix n && map_get bi_name_ix n == map_get bi_reg_n 0
+  && map_has bi_reg_r 0
+  && (let k = map_get bi_reg_r 0 in
+      let p = (if map_has bi_reg_r 1 then map_get bi_reg_r 1 else 0) in
+      match r with
+      | VInt x -> k == 1 && p == x | VStr h -> k == 2 && p == h | VArr h -> k == 3 && p == h
+      | VHsh h -> k == 4 && p == h | VObj h -> k == 5 && p == h | VNil -> k == 6
+      | VBool b -> k == 7 && p == (if b then 1 else 0)
+      | VSym _ -> k == 8
+      | VClass c -> k == 9 && map_has bi_class_name 0 && str_eq (map_get bi_class_name 0) c
+      | VExc (_, _) -> k == 10 | VBig _ -> k == 11 | VRat (_, _) -> k == 12 | VFlt _ -> k == 13
+      | VCpx (_, _) -> k == 14 | VRange (_, _, _) -> k == 15 | VProc h -> k == 16 && p == h
+      | VBind h -> k == 17 && p == h | VRegex (_, _, _) -> k == 18 | VMain -> k == 19
+      | _ -> false);
+// send, __send__ and public_send call what they are given as the caller's
+// own call would, and method, instance_method and respond_to? find it as that
+// call would: the refinements of the caller's file apply to them
+let bi_reg_sends = fn (u: unit) ->
+  map_has bi_reg_n 0
+  && (let i = map_get bi_reg_n 0 in
+      let is = fn (n: str) -> map_has bi_name_ix n && map_get bi_name_ix n == i in
+      is "send" || is "__send__" || is "public_send" || is "method" || is "public_method"
+      || is "instance_method" || is "public_instance_method" || is "respond_to?"
+      // ...and a Method (an object) called runs the method it was taken
+      // with, refined when the refinement was what it found
+      || (map_has bi_reg_r 0 && map_get bi_reg_r 0 == 5
+          && (is "call" || is "bind_call" || is "===" || is "[]" || is "yield" || is "to_proc")));
+// a call made from inside a builtin: no refinement answers it
+let bi_own_call = fn (n: str) -> fn (r: Val) ->
+  bi_running_here () && (if bi_reg_is n r || bi_reg_sends () then false else true);
 // a rescue ends whatever builtin raised at or above its own depth; a later
 // raise at this depth is the program's, not that builtin's
 let bi_raiser_drop = fn (u: unit) ->
@@ -6454,6 +7791,17 @@ let bi_rescued = fn (u: unit) ->
 // a probe that failed and was caught inside the interpreter cannot leave a
 // stale site for a later one. Without it that exception had no backtrace at
 // all: `begin; 1.nope; rescue => e; e.backtrace; end` was nil.
+// Installed after frame helpers are available. The callback captures no Ruby
+// environment: it retains only backtrace Strings and compact method metadata.
+let prim_bt_capture = vec_new ();
+let capture_prim_bt = fn (u: unit) ->
+  if vec_len prim_bt_capture == 0 then () else
+  let bt = (let capture9 = vec_get prim_bt_capture 0 in capture9 ()) in
+  let _ = (if map_has prim_missing "rbt" then map_delete prim_missing "rbt" else ()) in
+  let _ = (if map_has prim_missing "rbt_raw" then map_delete prim_missing "rbt_raw" else ()) in
+  match bt with
+  | VArr _ -> (let _ = map_set prim_missing "rbt" bt in map_set prim_missing "rbt_raw" (VBool true))
+  | _ -> ();
 let prim_nm_set = fn (v: Val) ->
   // A native missing call replaces an outer method_missing's bare-call
   // reason, just as dispatch to another Ruby method_missing does.
@@ -6465,7 +7813,8 @@ let prim_nm_set = fn (v: Val) ->
   let _ = map_set prim_missing "n" v in
   let _ = map_set prim_missing "nl" (VInt (cur_line ())) in
   let _ = map_set prim_missing "nd" (VInt (cd_get ())) in
-  map_set prim_missing "nf" (mkstr (cur_file ()));
+  let _ = map_set prim_missing "nf" (mkstr (cur_file ())) in
+  capture_prim_bt ();
 // ...and one that can: what the call was made on and with, for the
 // NoMethodError's #receiver and #args
 let prim_nm_set_ra = fn (recv: Val) -> fn (args: Val list) -> fn (v: Val) ->
@@ -6501,7 +7850,9 @@ let prim_raise_enc = fn (cls: str) -> fn (msg: str) -> fn (enc: str) ->
   let _ = map_set prim_missing "c" (mkstr cls) in
   let _ = map_set prim_missing "m" (mkstr msg) in
   let _ = if map_has prim_missing "i" then map_delete prim_missing "i" else () in
+  let new_site = (if map_has prim_missing "rl" then false else true) in
   let _ = note_raise_site () in
+  let _ = (if new_site then capture_prim_bt () else ()) in
   (let __fm = ("mere-ruby: " ++ cls ++ ": " ++ msg) in let _ = (if map_has prim_missing "i" then () else map_set prim_missing "i" (mkstr __fm)) in fail __fm);
 let prim_raise = fn (cls: str) -> fn (msg: str) ->
   let _ = (if map_has prim_missing "me" then map_delete prim_missing "me" else ()) in
@@ -6513,7 +7864,9 @@ let prim_raise = fn (cls: str) -> fn (msg: str) ->
   // TypeError raised afterwards -- the right exception, announced under the
   // wrong name.
   let _ = if map_has prim_missing "i" then map_delete prim_missing "i" else () in
+  let new_site = (if map_has prim_missing "rl" then false else true) in
   let _ = note_raise_site () in
+  let _ = (if new_site then capture_prim_bt () else ()) in
   (let __fm = ("mere-ruby: " ++ cls ++ ": " ++ msg) in let _ = (if map_has prim_missing "i" then () else map_set prim_missing "i" (mkstr __fm)) in fail __fm);
 // `Integer(x, exception: false)` / `Float(x, exception: false)` answer nil
 // where the raising form refuses. The refusal RULES must stay in one place --
@@ -6599,6 +7952,7 @@ let decl_local_name = fn (n0: str) ->
 //   constants in a class_eval) took 2.6 GB before its first statement ran.
 let tl_decl_names = fn (xs: str list) ->
   let seen = map_new () in
+  region TL_DECL_NAMES_B {
   let b = strbuf_new () in
   let rec go = fn (ys: str list) -> fn (first: bool) ->
     (match ys with
@@ -6611,7 +7965,7 @@ let tl_decl_names = fn (xs: str list) ->
               let _ = strbuf_push b y in
               go t false))) in
   let _ = go xs true in
-  strbuf_to_str b;
+  strbuf_to_str b };
 // Kernel#local_variables: the local names bound in `env`, as symbols in
 // insertion order. Internal slots (self, __cref, __for, &block, globals,
 // ivars, constants) are hidden so the result matches Ruby's.
@@ -6801,6 +8155,30 @@ let enc_canon_name = fn (nm: str) ->
   else if str_index_of nm (chr 3) >= 0 then enc_canon_name0 nm
   else (let r = enc_canon_name0 nm in
         let _ = map_set enc_canon_memo nm r in r);
+// (hkey_digest's question.) One class compares by bytes alone: every UTF-8
+// String (a String with no entry in str_enc is UTF-8), every ASCII-only one in
+// an ASCII-compatible encoding, and the empty one -- str_comparable says yes
+// for any two of them, and their bytes are then the whole answer. Anything else
+// is comparable only to its own encoding.
+// (per encoding -- its index in enc_names, which str_enc holds -- what decides
+//  it: "" for UTF-8, else the canonical name behind "+" when the encoding is
+//  ASCII-compatible and "-" when it is not. Asked of every String key with an
+//  encoding of its own on every store and lookup, where canonicalising the
+//  name each time cost 4% on a hash of binary keys.)
+let hkey_enc_memo = map_new ();
+let hkey_str_enc_fwd = fn (h: int) ->
+  if map_has str_enc h then
+    (let ei = map_get str_enc h in
+     let m = (if map_has hkey_enc_memo ei then map_get hkey_enc_memo ei
+              else (let e = enc_canon_name (vec_get enc_names ei) in
+                    let v = (if str_eq e "UTF-8" then "" else if enc_ascii_compat e then "+" ++ e else "-" ++ e) in
+                    let _ = map_set hkey_enc_memo ei v in v)) in
+     if str_len m == 0 then ""
+     // (an empty String is ASCII-only too: it meets every encoding)
+     else if ord (char_at m 0) == 43 then (if str_is_ascii h then "" else substring m 1 (str_len m))
+     else if str_len (sget h) == 0 then ""
+     else substring m 1 (str_len m))
+  else "";
 // (enc_ascii_compat is defined once, beside enc_is_dummy. A SECOND copy used
 // to live here that knew only UTF-16/32/7, and being the later definition it
 // won: every DUMMY encoding -- IBM037, CP50220/1, the ISO-2022-JP family --
@@ -7019,7 +8397,7 @@ let enc_valid = fn (s: str) -> fn (e: str) ->
           || str_eq e "SJIS-DoCoMo" || str_eq e "SJIS-KDDI" || str_eq e "SJIS-SoftBank" then
     enc_valid_sjis s
   else if str_eq e "Big5" || str_eq e "CP950" || str_eq e "CP951"
-          || str_eq e "Big5-HKSCS" || str_eq e "Big5-UAO" then enc_valid_db s 129 254 64 126 161 254 false
+          || str_eq e "Big5-HKSCS" || str_eq e "Big5-UAO" then enc_valid_db s 161 254 64 126 161 254 false
   else if str_eq e "CP949" then enc_valid_db s 129 254 65 90 97 254 true
   else if str_eq e "GBK" || str_eq e "CP936" then enc_valid_db s 129 254 64 126 128 254 true
   else if str_eq e "GB18030" then enc_valid_gb18030 s 0
@@ -7060,14 +8438,14 @@ let enc_sjis_family = fn (e: str) ->
   || str_eq e "SJIS-DoCoMo" || str_eq e "SJIS-KDDI" || str_eq e "SJIS-SoftBank";
 // the double-byte families the validator above models, as (lead, trail, trail2)
 // ranges -- the same numbers enc_valid_db is called with, read back here.
-// ⚠ ONLY the ranges that were checked against ruby for EVERY number in the
-// one- and two-byte space. The validator above also models Big5, CP949 and
-// GBK with (129, 254, ...), and ruby disagrees with all three -- it refuses
-// 0x8140 in Big5 and ACCEPTS a bare 0x80 in CP949 and GBK -- so chr leaves
-// them to the refusal below instead of answering from ranges that are wrong
-// in the permissive direction.
+// Checked against Ruby 4.0.10 over all one- and two-byte codepoints.
+// GBK also accepts the single byte 0x80 (handled by enc_clen1 below).
+// CP949 is still outside this model.
 let enc_db_ranges = fn (e: str) ->
   if str_eq e "EUC-KR" || str_eq e "GB2312" || str_eq e "GB12345" then (161, 254, 161, 254, 0 - 1, 0 - 1)
+  else if str_eq e "Big5" || str_eq e "CP950" || str_eq e "CP951"
+          || str_eq e "Big5-HKSCS" || str_eq e "Big5-UAO" then (161, 254, 64, 126, 161, 254)
+  else if str_eq e "GBK" || str_eq e "CP936" then (129, 254, 64, 126, 128, 254)
   else (0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1);
 let enc_max_clen = fn (e: str) ->
   if str_eq e "US-ASCII" then 1
@@ -7075,15 +8453,13 @@ let enc_max_clen = fn (e: str) ->
   else if enc_eucjp_family e then 3
   else if enc_sjis_family e then 2
   else if (match enc_db_ranges e with (l, _, _, _, _, _) -> l) > 0 then 2
-  // ⚠ modelled by the validator above but NOT verified for chr: Big5 and its
-  // variants, CP949, GBK/CP936, and the stateless ISO-2022-JP pair, which
+  // ⚠ modelled by the validator above but NOT verified for chr:
+  // CP949 and the stateless ISO-2022-JP pair, which
   // accepts ASCII and the EUC-JP katakana shift but not the trail pairs.
   else if str_eq e "EUC-TW" || str_eq e "GB18030"
           || str_eq e "Emacs-Mule" || str_eq e "UTF-16BE" || str_eq e "UTF-16LE"
           || str_eq e "UTF-32BE" || str_eq e "UTF-32LE"
-          || str_eq e "Big5" || str_eq e "CP950" || str_eq e "CP951"
-          || str_eq e "Big5-HKSCS" || str_eq e "Big5-UAO" || str_eq e "CP949"
-          || str_eq e "GBK" || str_eq e "CP936"
+          || str_eq e "CP949"
           || str_eq e "stateless-ISO-2022-JP" || str_eq e "stateless-ISO-2022-JP-KDDI" then 0 - 1
   // ⚠ NOT a dummy check. A dummy encoding is never DECODED, but Integer#chr
   // does not decode: ruby hands back the single byte for 0..255 in every one
@@ -7119,7 +8495,7 @@ let enc_clen1 = fn (e: str) -> fn (s: str) ->
     (match enc_db_ranges e with
      | (l_lo, l_hi, t1_lo, t1_hi, t2_lo, t2_hi) ->
        if l_lo > 0 then
-         (if b0 < 128 then 1
+         (if b0 < 128 || (b0 == 128 && (str_eq e "GBK" || str_eq e "CP936")) then 1
           else if b0 >= l_lo && b0 <= l_hi then
             (let v = bv 1 in
              if (v >= t1_lo && v <= t1_hi) || (t2_lo > 0 && v >= t2_lo && v <= t2_hi) then 2 else 0)
@@ -7318,3 +8694,9 @@ let rxv_imf = (let v = vec_new () in let _ = vec_push v 0 in v);
 // per program key: 1 when the cache may be used for it, 0 when not
 let rx_mc_ok = map_new ();
 
+
+// Only a method-generation stamp and a boolean; no Ruby handles are retained.
+let pattern_hash_cache = (let v = vec_new () in let _ = vec_push v (0 - 1) in let _ = vec_push v 0 in v);
+
+// Only the permanent Hash class's protocol fact, never an anonymous owner.
+let join_hash_protocol_cache = (let v = vec_new () in let _ = vec_push v (0 - 1) in let _ = vec_push v 0 in let _ = vec_compact v in v);

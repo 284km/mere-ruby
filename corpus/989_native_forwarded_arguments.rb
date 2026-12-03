@@ -92,3 +92,31 @@ rescue RuntimeError => error
 end
 GC.start
 p kept.call
+
+# Native forwarding storage must preserve #242's saved keyword provenance
+# when a first super has consumed its transient mark, including across GC.
+class RepeatedNativeForwarding < ForwardingParent
+  def call(...)
+    first = super
+    GC.start
+    [first, super]
+  end
+end
+p RepeatedNativeForwarding.new.call(23, j: 24) { :repeated }
+# Struct installs forwarding wrappers internally as well as through parsing.
+NativeForwardingStruct = Struct.new(:value, keyword_init: true)
+p NativeForwardingStruct[value: 25].to_h
+
+# ruby2_keywords callers retain their marked tail when the next method uses
+# the private native forwarding packet, with either implicit or explicit super.
+class NativePacketParent
+  def call(...) = forwarding_sink(...)
+end
+class NativePacketImplicitChild < NativePacketParent
+  ruby2_keywords def call(*args) = super
+end
+class NativePacketExplicitChild < NativePacketParent
+  ruby2_keywords def call(*args) = super(*args)
+end
+p NativePacketImplicitChild.new.call(26, k: 27)
+p NativePacketExplicitChild.new.call(28, m: 29)

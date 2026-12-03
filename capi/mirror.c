@@ -29,10 +29,12 @@ struct mr_mirror {
     unsigned long head_epoch;   /* when flags and klass were last asked */
     unsigned long body_epoch;   /* when the bytes / elements were last fetched */
     uint64_t hash;              /* of the body as fetched or last written back */
+    long synced;                /* a String's length as fetched or last written back, plus 1 (0: not known) -- MR_STR_CAT */
     long version;               /* an Array's version at the last fetch */
     long capa;                  /* elements an Array's buffer holds */
     char *own;                  /* a String's buffer when its bytes are not in the struct */
     long own_size;              /* ...and how many bytes it is */
+    int own_mapped;             /* ...and it is mapped (mr_big_alloc): unmapped, not freed. A buffer C made and the mirror took over is malloc's */
     long reserve;               /* room the interpreter asked for (mr_capi_reserve), not yet made */
     long slot;                  /* a String's: the bytes its struct is allocated in (0 until chosen) */
     int heap_only;              /* ...and the room asked for is to be a buffer, whatever it fits (rb_str_init) */
@@ -87,18 +89,105 @@ static struct mr_mirror *mirror_at(long number, int create) {
     return table[number];
 }
 
-static uint64_t hash_bytes(const void *p, size_t n, uint64_t seed) {
-    const unsigned char *s = p;
+/* What a struct's body hashed to tells whether C wrote into it (write_back).
+ * Four lanes over each 32 bytes, so the multiplications do not wait on each
+ * other: one lane was a chain of dependent multiplies, about 1.5 ms for 8 MiB,
+ * and a String C reads is hashed twice per call (when fetched and when the
+ * call ends). copy_hash is the same hash taken while the bytes are copied. */
+struct hash_lanes { uint64_t lane[4]; };
+static inline uint64_t mix(uint64_t h, uint64_t k) {
+    h = (h ^ k) * 0xFF51AFD7ED558CCDULL;
+    return h ^ (h >> 32);
+}
+/* (the length goes in at the end, hash_end, not here: so the lanes after the
+ *  first bytes are those of any longer hash of the same bytes, and a String
+ *  C appended to has the hash of what it was and of what it is in one pass
+ *  -- hash_two) */
+static void hash_start(struct hash_lanes *s, uint64_t seed) {
+    uint64_t h = seed;
+    s->lane[0] = h;
+    s->lane[1] = h ^ 0x6A09E667F3BCC908ULL;
+    s->lane[2] = h ^ 0xBB67AE8584CAA73BULL;
+    s->lane[3] = h ^ 0x3C6EF372FE94F82BULL;
+}
+static inline void hash_block(struct hash_lanes *s, const unsigned char *p) {
+    uint64_t k[4];
+    memcpy(k, p, 32);
+    s->lane[0] = mix(s->lane[0], k[0]);
+    s->lane[1] = mix(s->lane[1], k[1]);
+    s->lane[2] = mix(s->lane[2], k[2]);
+    s->lane[3] = mix(s->lane[3], k[3]);
+}
+/* (the last n < 32 bytes of `total`) */
+static uint64_t hash_end(struct hash_lanes *s, const unsigned char *p, size_t n, size_t total) {
+    uint64_t h = mix(mix(mix(mix(s->lane[0], s->lane[1]), s->lane[2]), s->lane[3]), total * 0x9E3779B97F4A7C15ULL);
+    while (n >= 8) {
+        uint64_t k;
+        memcpy(&k, p, 8);
+        h = mix(h, k);
+        p += 8; n -= 8;
+    }
+    while (n--) h = (h ^ *p++) * 0x100000001B3ULL;
+    return h ^ (h >> 29);
+}
+/* (under 32 bytes, one lane: the four cost more than they save there, and a
+ *  C call that reads many short Strings hashes each at every crossing) */
+static inline __attribute__((always_inline)) uint64_t hash_short(const unsigned char *s, size_t n, uint64_t seed) {
     uint64_t h = seed ^ (n * 0x9E3779B97F4A7C15ULL);
     while (n >= 8) {
         uint64_t k;
         memcpy(&k, s, 8);
-        h = (h ^ k) * 0xFF51AFD7ED558CCDULL;
-        h ^= h >> 32;
+        h = mix(h, k);
         s += 8; n -= 8;
     }
     while (n--) h = (h ^ *s++) * 0x100000001B3ULL;
     return h ^ (h >> 29);
+}
+static uint64_t hash_long(const unsigned char *s, size_t n, uint64_t seed) {
+    struct hash_lanes h;
+    hash_start(&h, seed);
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32) hash_block(&h, s + i);
+    return hash_end(&h, s + i, n - i, n);
+}
+/* hash_bytes(s, n, seed), and through *first hash_bytes(s, had, seed), in one
+ * pass (32 <= had < n) */
+static uint64_t hash_two(const unsigned char *s, size_t had, size_t n, uint64_t seed, uint64_t *first) {
+    struct hash_lanes h;
+    hash_start(&h, seed);
+    size_t i = 0, cut = had & ~(size_t)31;
+    for (; i < cut; i += 32) hash_block(&h, s + i);
+    struct hash_lanes at = h;
+    *first = hash_end(&at, s + cut, had - cut, had);
+    for (; i + 32 <= n; i += 32) hash_block(&h, s + i);
+    return hash_end(&h, s + i, n - i, n);
+}
+static inline __attribute__((always_inline)) uint64_t hash_bytes(const void *p, size_t n, uint64_t seed) {
+    return n < 32 ? hash_short(p, n, seed) : hash_long(p, n, seed);
+}
+/* Copy n bytes to dst unless dst already holds them, and answer
+ * hash_bytes(src, n, seed). *changed: whether dst was written -- on entry,
+ * whether it must be (dst holds something else). One pass over src. */
+static uint64_t copy_hash(unsigned char *dst, const unsigned char *src, size_t n, uint64_t seed, int *changed) {
+    if (n < 32) {
+        if (!*changed && memcmp(dst, src, n)) *changed = 1;
+        if (*changed) memcpy(dst, src, n);
+        return hash_short(src, n, seed);
+    }
+    struct hash_lanes h;
+    hash_start(&h, seed);
+    int ch = *changed;
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        if (!ch && memcmp(dst + i, src + i, 32)) ch = 1;
+        if (ch) memcpy(dst + i, src + i, 32);
+        hash_block(&h, src + i);
+    }
+    size_t rest = n - i;
+    if (rest && !ch && memcmp(dst + i, src + i, rest)) ch = 1;
+    if (rest && ch) memcpy(dst + i, src + i, rest);
+    *changed = ch;
+    return hash_end(&h, src + i, rest, n);
 }
 /* ---- the slot a String's struct is allocated in ------------------------------ */
 /* CRuby allocates a String's struct in a slot of one of five sizes -- 40, 80,
@@ -161,20 +250,49 @@ static int term_of_index(int index) {
 static int str_term(const struct mr_mirror *m) {
     return term_of_index((int)((m->as.basic.flags >> RUBY_ENCODING_SHIFT) & RUBY_ENCODING_INLINE_MAX));
 }
+/* The String's own buffer: let go, made, resized (core.c's big buffers: a
+ * buffer of 1 MiB or more is mapped). */
+static void own_free(struct mr_mirror *m) {
+    mr_big_free(m->own, (size_t)m->own_size, m->own_mapped);
+    m->own = NULL;
+    m->own_size = 0;
+    m->own_mapped = 0;
+}
+static char *own_alloc(size_t size, int *mapped) {
+    char *p = mr_big_alloc(size);
+    *mapped = mr_big(size);
+    return p;
+}
+static char *own_resize(struct mr_mirror *m, size_t size) {
+    char *p;
+    if (!m->own_mapped && !mr_big(size)) p = realloc(m->own, size);
+    else {
+        int mapped;
+        p = own_alloc(size, &mapped);
+        if (!p) return NULL;
+        memcpy(p, m->own, (size_t)m->own_size < size ? (size_t)m->own_size : size);
+        mr_big_free(m->own, (size_t)m->own_size, m->own_mapped);
+        m->own_mapped = mapped;
+    }
+    if (p) { m->own = p; m->own_size = (long)size; }
+    return p;
+}
 /* What C did to the struct's buffer since the mirror last looked. */
 static void str_adopt(struct mr_mirror *m) {
     if (str_embedded(m)) {
         /* (C moved the bytes back into the struct) */
-        if (m->own) { free(m->own); m->own = NULL; m->own_size = 0; }
+        if (m->own) own_free(m);
         return;
     }
     char *p = m->as.string.as.heap.ptr;
     if (p == m->own) return;
     /* (a pointer into its own buffer -- a substring C made by moving it -- keeps the buffer) */
     if (m->own && p > m->own && p < m->own + m->own_size) return;
-    free(m->own);
+    own_free(m);
+    /* (C's own buffer, from malloc) */
     m->own = p;
     m->own_size = p ? m->as.string.as.heap.aux.capa + 1 : 0;
+    m->own_mapped = 0;
 }
 static long str_capacity(struct mr_mirror *m, int term) {
     return str_embedded(m) ? embed_room(m) - term : (m->as.string.as.heap.ptr ? m->as.string.as.heap.aux.capa : 0);
@@ -202,25 +320,31 @@ static void string_room(struct mr_mirror *m, long need, int term, int mode) {
     long len = m->body == T_STRING ? m->as.string.len : 0;
     char *p;
     if (str_embedded(m)) {
-        p = malloc(size);
+        int mapped;
+        p = own_alloc(size, &mapped);
         if (!p) rb_memerror();
         memcpy(p, embed_ary(m), (size_t)embed_room(m) < size ? (size_t)embed_room(m) : size);
         m->as.basic.flags |= RSTRING_NOEMBED;
+        m->own = p;
+        m->own_size = (long)size;
+        m->own_mapped = mapped;
     }
     else if (m->own && m->as.string.as.heap.ptr == m->own) {
-        p = realloc(m->own, size);
+        p = own_resize(m, size);
         if (!p) rb_memerror();
     }
     else {
         /* (the bytes start inside the buffer: they move to the front of a new one) */
-        p = malloc(size);
+        int mapped;
+        p = own_alloc(size, &mapped);
         if (!p) rb_memerror();
         if (m->as.string.as.heap.ptr && len > 0) memcpy(p, m->as.string.as.heap.ptr, (size_t)(len < want ? len : want));
-        free(m->own);
+        own_free(m);
+        m->own = p;
+        m->own_size = (long)size;
+        m->own_mapped = mapped;
     }
     memset(p + want, 0, 4);
-    m->own = p;
-    m->own_size = (long)size;
     m->as.string.as.heap.ptr = p;
     m->as.string.as.heap.aux.capa = want;
 }
@@ -240,19 +364,15 @@ static int str_resize(struct mr_mirror *m, long len, int term) {
         long keep = slen < len ? slen : len;
         char *ary = embed_ary(m);
         if (keep > 0 && p) memmove(ary, p, (size_t)keep);
-        free(m->own);
-        m->own = NULL;
-        m->own_size = 0;
+        own_free(m);
         m->as.basic.flags &= ~(VALUE)RSTRING_NOEMBED;
     }
     else {
         long capa = m->as.string.as.heap.aux.capa;
         if (capa < len || capa - len > (len < 1024 ? len : 1024)) {
             if (m->as.string.as.heap.ptr == m->own) {
-                char *p = realloc(m->own, (size_t)len + 4);
+                char *p = own_resize(m, (size_t)len + 4);
                 if (!p) rb_memerror();
-                m->own = p;
-                m->own_size = len + 4;
                 m->as.string.as.heap.ptr = p;
                 m->as.string.as.heap.aux.capa = len;
             }
@@ -263,7 +383,11 @@ static int str_resize(struct mr_mirror *m, long len, int term) {
     return 1;
 }
 
-static uint64_t body_hash(struct mr_mirror *m) {
+/* (inlined where it is used: write_back runs it for every touched struct at
+ *  every crossing, and a call there, with the length tested again inside,
+ *  cost about five instructions each time -- hold_locals(20000), PR #284's
+ *  review) */
+static inline __attribute__((always_inline)) uint64_t body_hash(struct mr_mirror *m) {
     if (m->body == T_STRING)
         return hash_bytes(str_ptr(m), (size_t)m->as.string.len, 1);
     return hash_bytes(m->as.array.as.heap.ptr, sizeof(VALUE) * (size_t)m->as.array.as.heap.len, 2);
@@ -275,6 +399,8 @@ static uint64_t body_hash(struct mr_mirror *m) {
  *  marked object holds the interpreter marks itself.) */
 static int marking;
 int mr_capi_mark_unasked(void) { return marking && !mr_capi_calling(); }
+/* (a collection is marking: a dmark is running, inside a C call or not) */
+int mr_capi_marking(void) { return marking; }
 static struct mr_mirror *refresh_head(struct mr_mirror *m, VALUE obj) {
     if (m->head_epoch == mr_epoch) return m;
     VALUE packed = mr_up1(MR_DESCRIBE, obj);
@@ -400,19 +526,50 @@ static void touch(struct mr_mirror *m, VALUE obj) {
 }
 
 /* Write one struct back when C changed it. Answers whether it did. */
+/* (a String C appends to is written back as its tail once what the interpreter
+ *  has of it is this long: below it, all of it, as before) */
+#define CAT_FROM_BYTES (64 * 1024)
 static int write_back(struct mr_mirror *m, VALUE obj) {
     if (!m->body) return 0;
-    uint64_t now = body_hash(m);
+    /* (a String C may have appended to: its hash now, and of the part it
+     *  last synced, in one pass) */
+    long had = m->body == T_STRING ? m->synced - 1 : -1;
+    int appended = had >= CAT_FROM_BYTES && m->as.string.len > had;
+    uint64_t first = 0;
+    uint64_t now = appended ? hash_two((const unsigned char *)str_ptr(m), (size_t)had, (size_t)m->as.string.len, 1, &first)
+                            : body_hash(m);
     if (now == m->hash) return 0;
+    uint64_t before = m->hash;
     struct mr_transit saved;
     mr_transit_save(&saved, -1);
     m->hash = now;
     if (m->body == T_STRING) {
         str_adopt(m);
-        if (m->as.string.len < 0 || m->as.string.len > str_capacity(m, str_term(m)))
+        long len = m->as.string.len;
+        if (len < 0 || len > str_capacity(m, str_term(m)))
             mr_fatal("a String's length was set past its capacity");
-        mr_put_bytes(str_ptr(m), m->as.string.len);
-        mr_up1(MR_STR_SET, obj);
+        /* Only what C appended, when the String it last synced is big and
+         * is still how this buffer starts (its hash: `before`, the hash
+         * then). MR_STR_CAT refuses it unless the interpreter's String is
+         * that long. A write Ruby made since is in the buffer already:
+         * rb_mere_string fetches the String again after any call into Ruby,
+         * and RSTRING, RSTRING_PTR, rb_str_set_len and the rest go through
+         * it. (Only a struct C kept across such a call and wrote the length
+         * of skips the fetch; ruby's String is then Ruby's bytes with C's
+         * after them, and so is this one.) msgpack's Buffer#read appends
+         * 32 KiB at a time between IO reads; sending all of it at each read
+         * made the whole of it again in the interpreter every time. */
+        int sent = 0;
+        if (appended && first == before) {
+            mr_put_bytes(str_ptr(m) + had, len - had);
+            sent = (int)mr_up2(MR_STR_CAT, obj, (VALUE)had);
+        }
+        if (!sent) {
+            mr_put_bytes(str_ptr(m), len);
+            mr_up1(MR_STR_SET, obj);
+        }
+        m->synced = len + 1;
+        if (sent) { mr_transit_restore(&saved); return 2; }
     }
     else {
         if (m->as.array.as.heap.len < 0 || m->as.array.as.heap.len > m->capa) mr_fatal("an Array's length was set past its capacity");
@@ -453,28 +610,17 @@ void mr_mirror_frozen_by_c(VALUE obj) {
     if (m) m->frozen_by_c = 1;
 }
 
-void *rb_mere_string(VALUE obj) {
-    struct mr_mirror *m = mr_mirror_of(obj);
-    if ((m->as.basic.flags & 0x1f) != T_STRING) goto wrong;
-    if (m->body == T_STRING && m->body_epoch == mr_epoch) return &m->as.string;
-    if (m->body == T_STRING) str_adopt(m);
-    /* What C wrote through a pointer it kept across a call is not lost to
-     * the fetch: it goes back first, and is then what the interpreter has. */
-    if (m->body == T_STRING && write_back(m, obj)) {
-        m->body_epoch = mr_epoch;
-        touch(m, obj);
-        return &m->as.string;
-    }
-    mr_up1(MR_STR_GET, obj);
-    const mere_bytes *b = mr_got_bytes();
-    long len = (long)b->len;
+/* A String's bytes, from the interpreter, into its struct. The buffer is
+ * the String as far as C can tell, also past its length: what C wrote
+ * there (to reveal with rb_str_set_len later) stays, and so does everything
+ * when the interpreter has the very bytes the buffer holds. Only a String
+ * that changed is copied in, and ends in its encoding's terminator. A new
+ * buffer is as long as the String, or as the room the interpreter asked
+ * for (String.new(capacity:)). The bytes are compared, copied and hashed
+ * in one pass (copy_hash). */
+static void str_take(struct mr_give_to *to, const char *bytes, long len) {
+    struct mr_mirror *m = mirror_at(to->number, 1);
     int term = str_term(m);
-    /* The buffer is the String as far as C can tell, also past its length:
-     * what C wrote there (to reveal with rb_str_set_len later) stays, and
-     * so does everything when the interpreter has the very bytes the
-     * buffer holds. Only a String that changed is copied in, and ends in
-     * its encoding's terminator. A new buffer is as long as the String, or
-     * as the room the interpreter asked for (String.new(capacity:)). */
     if (m->body != T_STRING && !str_embedded(m)) {
         m->as.string.as.heap.ptr = NULL;
         m->as.string.as.heap.aux.capa = 0;
@@ -482,18 +628,76 @@ void *rb_mere_string(VALUE obj) {
     string_room(m, len > m->reserve ? len : m->reserve, term, m->heap_only ? ROOM_HEAP : ROOM_EXACT);
     m->reserve = 0;
     m->heap_only = 0;
-    if (!(m->body == T_STRING && m->as.string.len == len && !memcmp(str_ptr(m), b->data, (size_t)len))) {
-        memcpy(str_ptr(m), b->data, (size_t)len);
-        memset(str_ptr(m) + len, 0, (size_t)term);
-    }
+    int changed = !(m->body == T_STRING && m->as.string.len == len);
+    m->hash = copy_hash((unsigned char *)str_ptr(m), (const unsigned char *)bytes, (size_t)len, 1, &changed);
+    if (changed) memset(str_ptr(m) + len, 0, (size_t)term);
     m->as.string.len = len;
+    m->synced = len + 1;
     m->body = T_STRING;
-    m->hash = body_hash(m);
+}
+
+void *rb_mere_string(VALUE obj) {
+    struct mr_mirror *m = mr_mirror_of(obj);
+    if ((m->as.basic.flags & 0x1f) != T_STRING) goto wrong;
+    if (m->body == T_STRING && m->body_epoch == mr_epoch) return &m->as.string;
+    if (m->body == T_STRING) str_adopt(m);
+    /* What C wrote through a pointer it kept across a call is not lost to
+     * the fetch: it goes back first, and is then what the interpreter has
+     * -- when it went whole. When only its tail went (write_back answers 2),
+     * the interpreter's String is its own first bytes and that tail, which
+     * differ from the struct's when Ruby wrote them while C kept the struct
+     * (mirror.c MR_STR_CAT): the String is fetched, as below. */
+    int wrote = m->body == T_STRING ? write_back(m, obj) : 0;
+    if (wrote == 1) {
+        m->body_epoch = mr_epoch;
+        touch(m, obj);
+        return &m->as.string;
+    }
+    /* (the bytes go into the struct while the request runs: str_take) */
+    struct mr_give_to to = { str_take, MR_NUMBER(obj), 0 };
+    mr_give_next(&to);
+    mr_up1(MR_STR_GET, obj);
+    m = mirror_at(MR_NUMBER(obj), 1);
+    if (!to.taken) {
+        /* (...or they came in transit) */
+        const mere_bytes *b = mr_got_bytes();
+        str_take(&to, (const char *)b->data, (long)b->len);
+    }
     m->body_epoch = mr_epoch;
     touch(m, obj);
     return &m->as.string;
   wrong:
     rb_raise(rb_eTypeError, "wrong argument type %s (expected String)", rb_obj_classname(obj));
+}
+
+/* rb_str_new(NULL, len) of a big len: the interpreter makes an empty String,
+ * and the zero bytes are made here, in the struct's buffer, where C is about
+ * to write them. They reach the interpreter at the next crossing, as any
+ * write C makes: the struct is watched, and its hash is not the hash of what
+ * the interpreter has. Before, the bytes were zeroed in transit, became a
+ * String of zeros in the interpreter, were fetched back into the struct and
+ * then written back -- four copies of a String msgpack's recursive packer
+ * makes of each level's whole buffer (1.5 GB at the peak of its packer spec
+ * on Linux, ruby 0.37 GB). (`enc`: the encoding's index, as make() has it) */
+VALUE mr_string_new_zeroed(long len, int enc) {
+    mr_put_bytes("", 0);
+    mr_put_text(mr_enc_name_of_index(enc));
+    VALUE obj = mr_up1(MR_STR_NEW, (VALUE)enc);
+    struct mr_mirror *m = mr_mirror_of(obj);
+    int term = str_term(m);
+    if (m->body != T_STRING && !str_embedded(m)) {
+        m->as.string.as.heap.ptr = NULL;
+        m->as.string.as.heap.aux.capa = 0;
+    }
+    string_room(m, len, term, ROOM_EXACT);
+    memset(str_ptr(m), 0, (size_t)len + (size_t)term);
+    m->as.string.len = len;
+    m->body = T_STRING;
+    m->hash = body_hash(m) ^ 1;
+    m->synced = 0 + 1;  /* (the interpreter has it empty) */
+    m->body_epoch = mr_epoch;
+    touch(m, obj);
+    return obj;
 }
 
 static void array_room(struct mr_mirror *m, long capa) {
@@ -621,11 +825,9 @@ void mr_string_reserve(VALUE str, long capa) {
     int term = str_term(m);
     if (!str_embedded(m) && m->own && m->as.string.as.heap.ptr == m->own
         && capa >= m->as.string.len && capa != m->as.string.as.heap.aux.capa) {
-        char *p = realloc(m->own, (size_t)capa + 4);
+        char *p = own_resize(m, (size_t)capa + 4);
         if (!p) rb_memerror();
         memset(p + capa, 0, 4);
-        m->own = p;
-        m->own_size = capa + 4;
         m->as.string.as.heap.ptr = p;
         m->as.string.as.heap.aux.capa = capa;
         return;
@@ -802,7 +1004,7 @@ int mr_capi_release(int number) {
             }
     }
     free(m->io);
-    if (m->body == T_STRING) { str_adopt(m); free(m->own); }
+    if (m->body == T_STRING) { str_adopt(m); own_free(m); }
     if (m->body == T_ARRAY) free((void *)m->as.array.as.heap.ptr);
     int ran = 0;
     if (m->data && mr_without("dfree")) { free(m); return 0; }

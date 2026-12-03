@@ -1,6 +1,7 @@
 #!/bin/sh
 # Run every corpus program under the reference ruby and under ./mere-ruby,
-# and diff the outputs. Exits non-zero on the first mismatch.
+# and diff stdout/status. Optional stderr comparisons use the same executions.
+# Stdout/status retain first-failure behavior; stderr is compared in one batch.
 set -e
 . "$(cd "$(dirname "$0")" && pwd)"/tools/ref_ruby.sh
 # The reference ruby's own output depends on its default external encoding:
@@ -16,6 +17,13 @@ export RUBYOPT
 # moved onto ./mere-ruby, because a sweep in flight owns that path -- writing
 # it mid-measurement tests a half-written binary and invents a regression.
 MR_BIN="${MR_BIN:-./mere-ruby}"
+# Stderr is opt-in while the measured baseline differences are corrected.
+# Both modes retain ordering and duplicates; "all" also checks non-warning text.
+sb_stderr="${CORPUS_STDERR:-off}"
+case "$sb_stderr" in
+  off|warnings|all) ;;
+  *) echo "CORPUS_STDERR must be off, warnings or all" >&2; exit 2 ;;
+esac
 # A caller may supply reference stdlib paths through RUBYLIB. They are fallbacks
 # for Mere, whose C-backed libraries (including monitor) are shipped internally.
 # Do not reorder the reference side or override paths a program adds with -I
@@ -35,7 +43,20 @@ case "$errno_out" in
              echo "an Errno class has no strerror text -- see errno_desc in main.mere"
              exit 1;;
 esac
-# A second self-check: every global map that holds object handles is a GC root
+# A class's counts beside the shapes (sh_cls_var, sh_cls_cap) are kept by its
+# name and nothing bounds them but the collector: 3,000 classes made and
+# dropped, each with objects of two shapes, and an object's singleton class
+# each turn, must leave a few hundred keys at most. Before the sweep dropped
+# them (note 559 step 2b, #322's review) every class left its keys for good.
+shape_out="$(MERE_RUBY_STORE_STATS=1 env ${mere_rubylib:+RUBYLIB="$mere_rubylib"} "$MR_BIN" tools/shape_class_tables_check.rb 2>&1 >/dev/null || true)"
+for row in sh_cls_var sh_cls_cap; do
+  n="$(printf '%s\n' "$shape_out" | awk -v r="$row" '$1 == r { print $2 }')"
+  if [ -z "$n" ] || [ "$n" -gt 300 ]; then
+    echo "$row holds ${n:-no row} keys after 3,000 dropped classes (tools/shape_class_tables_check.rb): a dead class's keys are not swept"
+    exit 1
+  fi
+done
+# Another self-check: every global map that holds object handles is a GC root
 # (or is named, with its reason, in tools/gc_roots_allow.txt). The table that
 # was missing from the roots on 2026-09-03 cost `require "bundler"` two weeks.
 # MR_C, when the caller has just emitted one, so this reads the tree it is
@@ -64,6 +85,15 @@ esac
 # never see -- green build, green corpus, and one program that fails for no
 # visible reason.
 ./tools/meth_writes_check.sh > /dev/null || { ./tools/meth_writes_check.sh; exit 1; }
+# ...and: no object's instance variable is read or written by its table key
+# "<id>@<name>" outside the door (m_state's iv_*). Since note 559 step 2b the
+# variable is in a shape's slot, and such a read finds nothing, quietly.
+./tools/iv_door_check.sh > /dev/null || { ./tools/iv_door_check.sh; exit 1; }
+# ...and every StrBuf is made inside a region block (or allowed, with the reason
+# it may stay): one made outside is the default region's, which nothing gives
+# back, and its buffer -- the size of what it built -- stays for the rest of the
+# run, every call.
+python3 ./tools/strbuf_region_check.py > /dev/null || { python3 ./tools/strbuf_region_check.py; exit 1; }
 # ...a seventh: every `name_set "tag"` has an arm in name_spec. A tag with no
 # arm builds an EMPTY table, which is a predicate answering false about every
 # name -- a wrong answer, not a crash.
@@ -95,6 +125,11 @@ esac
 tmpd="$(mktemp -d "${TMPDIR:-/tmp}/mere_ruby_corpus.XXXXXX")"
 trap 'rm -rf "$tmpd"' EXIT
 exp="$tmpd/exp.txt"; got="$tmpd/got.txt"; dif="$tmpd/diff.txt"
+stderr_manifest="$tmpd/stderr.tsv"
+if [ "$sb_stderr" != off ]; then
+  mkdir "$tmpd/stderr"
+  : > "$stderr_manifest"
+fi
 
 # ⚠ `--both` RUNS THE REFERENCE ONCE, NOT TWICE. Every change is swept with the
 # hash index ON and again with it OFF, which used to be two whole invocations of
@@ -107,12 +142,17 @@ exp="$tmpd/exp.txt"; got="$tmpd/got.txt"; dif="$tmpd/diff.txt"
 # that enumerate ENV compare sizes against themselves rather than absolutely).
 # So the reference side of the second pass was pure repetition.
 #
-# ⚠ It is one PROCESS rather than two on purpose. 13 corpus programs write fixed
-# `/tmp` paths -- `/tmp/mere_ruby_corpus_105.bin`, `/tmp/mrb_al_source.rb` -- so
-# two passes running CONCURRENTLY would delete each other's files and the
-# failure would look exactly like an interpreter bug. That is a trap this
-# project has already been caught by once, with `diff <(a) <(b)`. Sequential in
-# one process keeps the programs' assumptions true.
+# Two runs of this script may go at once, even in one tree. A corpus program
+# that writes a file names it with the process id (`/tmp/mr277_#{$$}.txt`,
+# `corpus/zzz_to_path_#{$$}.txt`) or under Dir.tmpdir with the id, and one that
+# listens asks for port 0. They used to write fixed paths (`/tmp/mrb_al_source.rb`,
+# `corpus/531_object_root_constants.rb.autoload.rb`) and listen on a fixed port
+# (53791), so two runs at once deleted each other's files and refused each
+# other's listener, and the FAIL looked exactly like an interpreter bug. A new
+# program keeps to this: no fixed path it writes, no fixed port it listens on,
+# and nothing it prints that depends on the id. Measured 2026-11-28 by running
+# every program under the reference ruby with writes denied outside a private
+# TMPDIR and outside paths that carry a process id: none wrote anywhere else.
 sb_both=0
 if [ "${1:-}" = "--both" ]; then
   sb_both=1
@@ -128,8 +168,19 @@ pass=0
 failed=0
 total=0
 for f in corpus/*.rb; do
-  rrc=0; "$REF_RUBY_BIN" "$f" > "$exp" 2>/dev/null || rrc=$?
-  mrc=0; env ${mere_rubylib:+RUBYLIB="$mere_rubylib"} "$MR_BIN" "$f" > "$got" || mrc=$?
+  rrc=0
+  mrc=0
+  if [ "$sb_stderr" = off ]; then
+    "$REF_RUBY_BIN" "$f" > "$exp" 2>/dev/null || rrc=$?
+    env ${mere_rubylib:+RUBYLIB="$mere_rubylib"} "$MR_BIN" "$f" > "$got" || mrc=$?
+  else
+    stderr_name="${f##*/}"
+    stderr_reference="$tmpd/stderr/$stderr_name.ref"
+    stderr_on="$tmpd/stderr/$stderr_name.on"
+    stderr_off="-"
+    "$REF_RUBY_BIN" "$f" > "$exp" 2> "$stderr_reference" || rrc=$?
+    env ${mere_rubylib:+RUBYLIB="$mere_rubylib"} "$MR_BIN" "$f" > "$got" 2> "$stderr_on" || mrc=$?
+  fi
   total=$((total + 1))
   bad=0
   if ! diff -u "$exp" "$got" > "$dif"; then
@@ -143,12 +194,21 @@ for f in corpus/*.rb; do
   fi
   if [ "$bad" = 1 ] && [ "$sb_keep" != 1 ]; then exit 1; fi
   if [ "$sb_both" = 1 ]; then
-    mrc=0; MERE_RUBY_NO_HASH_INDEX=1 env ${mere_rubylib:+RUBYLIB="$mere_rubylib"} "$MR_BIN" "$f" > "$got" || mrc=$?
+    mrc=0
+    if [ "$sb_stderr" = off ]; then
+      MERE_RUBY_NO_HASH_INDEX=1 env ${mere_rubylib:+RUBYLIB="$mere_rubylib"} "$MR_BIN" "$f" > "$got" || mrc=$?
+    else
+      stderr_off="$tmpd/stderr/$stderr_name.off"
+      MERE_RUBY_NO_HASH_INDEX=1 env ${mere_rubylib:+RUBYLIB="$mere_rubylib"} "$MR_BIN" "$f" > "$got" 2> "$stderr_off" || mrc=$?
+    fi
     if ! diff -u "$exp" "$got" > "$dif" || [ "$rrc" != "$mrc" ]; then
       echo "FAIL $f (with MERE_RUBY_NO_HASH_INDEX=1; ruby exited $rrc, mere-ruby $mrc)"
       cat "$dif"
       bad=1
     fi
+  fi
+  if [ "$sb_stderr" != off ]; then
+    printf '%s\t%s\t%s\t%s\n' "$f" "$stderr_reference" "$stderr_on" "$stderr_off" >> "$stderr_manifest"
   fi
   if [ "$bad" = 1 ]; then
     failed=$((failed + 1))
@@ -158,6 +218,11 @@ for f in corpus/*.rb; do
     echo "ok   $f"
   fi
 done
+stderr_status=0
+if [ "$sb_stderr" != off ]; then
+  "$REF_RUBY_BIN" tools/corpus_stderr_check.rb "$sb_stderr" "$stderr_manifest" \
+    "$REF_RUBY_BIN" "$MR_BIN" "$PWD" "$tmpd" "${CORPUS_STDERR_REPORT:-}" || stderr_status=$?
+fi
 if [ "$failed" != 0 ]; then
   echo "$failed/$total corpus programs differ from ruby ($pass match)"
   exit 1
@@ -166,4 +231,7 @@ if [ "$sb_both" = 1 ]; then
   echo "$pass/$pass corpus programs match ruby, with the hash index ON and OFF"
 else
   echo "$pass/$pass corpus programs match ruby"
+fi
+if [ "$stderr_status" != 0 ]; then
+  exit "$stderr_status"
 fi

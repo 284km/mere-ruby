@@ -13,14 +13,23 @@ the Rails plan. The application in `railstest/app` is measured separately by
   gets its own copy of the tagged tree (`git archive`), because tests write
   beside themselves and the two sides run at the same time.
 - **Gems**: `Gemfile` and `Gemfile.lock` hold the published Rails gems,
-  sqlite3, minitest, and five test-only gems. The test-only gems are
+  sqlite3, minitest, and test-only gems. The original test-only gems are
   minitest-mock, rexml, rack-cache, bcrypt and msgpack, at the versions in
   Rails' own lock. minitest (6.1.0) and sqlite3 (2.10.2) are the
   application's locked versions, not Rails' (6.0.6 and 2.9.4). One lock for
   both measurements keeps one set of native builds to trust, and Rails 8.1.4.1
   accepts both. The lock was made from the application's lock with
   `bundle lock --conservative`. That drops puma and adds the five gems.
-  `archives.lock.json` pins all 73 archives with their SHA-256.
+  Action Pack also needs Capybara 3.40.0, Dalli 4.3.3, Launchy 3.1.1 and
+  Selenium WebDriver 4.44.0. These direct versions, and the RubyZip 2.4.1
+  constraint, come from Rails' lock. Their transitive dependencies were
+  resolved conservatively, preserving every previously locked package.
+  Active Support's file-watcher tests add Listen 3.10.0, at Rails' locked
+  version, with rb-fsevent, rb-inotify and ffi.
+  `archives.lock.json` pins all 89 archives with their SHA-256.
+  When updating from an earlier lock (73 or 85 archives), run `restore` again before
+  `install`. Existing archive bytes are reused; the new locked inventory must
+  be complete and contain no extra archives.
   Rails' own Gemfile is not used: it pulls in external-service gems
   (mysql, redis, selenium, ...) and documentation tools.
 - **Component code**: the tests take `lib/` from the installed component gems.
@@ -43,10 +52,17 @@ measured after it has installed its own gem home.
 
 ## Environment
 
-Both sides use the application measurement's bootstrap (`../bootstrap.rb`),
+By default both sides use the application bootstrap (`../bootstrap.rb`),
 with their own gem home and Bundler, and a scrubbed environment. mere-ruby is
 also given the reference standard library on `RUBYLIB`, as in `../README.md`.
 That is how mere-ruby sees default gem specs. The reference is not.
+
+Action Pack needs `--framework-bootstrap`: this opt-in startup loads the
+reference standard library's unmodified `bundled_gems`, `did_you_mean` and
+`error_highlight`, restoring libraries suppressed by `--disable-gems`.
+Other components retain their existing startup unless the flag is supplied.
+The flag and the selected bootstrap's hash are recorded in `results.json`.
+Installation always keeps the application bootstrap.
 
 A file runs from the component directory as
 
@@ -79,6 +95,42 @@ runner refuses:
 
 ## Verdicts
 
+Test names are compared literally by default. A parameterized test may put
+an anonymous class address in its name, which differs between processes.
+`run --case-identity-policy opaque-class-addresses` explicitly permits pairing
+unique `#<Class:0x...>` descriptions. Both inventories must be COMPLETE;
+ambiguous shapes and inconsistent address relationships remain unmatched.
+Raw case names stay in `sides`, accepted mappings are recorded as
+`case_identity_aliases`, and the selected policy is recorded at the top level.
+Failures, skips, extra tests and incomplete runs retain their original meaning.
+`compare` requires the same identity policy in both records. With the opaque
+policy it also pairs their COMPLETE reference inventories, so changed process
+addresses cannot conceal a lost MATCH. Ambiguities still fail conservatively.
+
+`rails-argument-descriptions` additionally pairs the three current-clock Range
+descriptions in Rails 8.1.4.1's unchanged `argument_serialization_test.rb`.
+Its source SHA-256 must match the runner's pin; changed or unknown sources
+retain literal clock names. Each description must be unique on both COMPLETE
+inventories. Endpoint UTC offsets, test types and range forms remain part of
+the identity. Assertions run unchanged; a paired failure remains RED. Both
+original names and accepted aliases remain available in the record. The
+existing policies retain their behavior.
+
+Before discarding clock text, each side must independently describe the
+expected interval: ten calendar days to Date.today (allowing a two-second
+midnight crossing), ten elapsed hours, or four elapsed weeks (two-second
+tolerance for separate clock reads). DateTime weekdays and Date's printed
+Julian day must agree with the calendar date. Invalid dates, offsets or
+intervals retain literal identities. Subsecond precision may vary.
+
+ActiveJob's `exceptions_test.rb` eagerly loads SneakersAdapter even when using
+a built-in adapter. Its real gem dependencies are locked here; no RabbitMQ
+worker is started. Run that file with `--env AJ_ADAPTER=test` to exercise its
+scheduling tests: inline skips the entire test class. `continuation_test.rb`
+also needs test, and `async_adapter_test.rb` needs async. Keep the disjoint
+adapter cohorts and their environments visible when reporting a component.
+
+
 Each test name the reference reports gets one verdict:
 
 | verdict | meaning |
@@ -106,7 +158,10 @@ line, so a class name with spaces (a `describe` block) is kept whole. A test
 that prints to stdout without a newline puts that output in front of its own
 result line. The name read then carries the output, and the test shows as
 MISSING on one side and EXTRA on the other (unless both sides print it the
-same way). It is never counted as a MATCH that did not happen.
+same way). It is never counted as a MATCH that did not happen. A test logger may put
+lines between minitest's name prefix and its duration/verdict; the parser
+keeps that explicit name pending until its result arrives. An orphan result
+or a missing verdict still fails the transcript count checks.
 
 ## Use
 
@@ -132,6 +187,32 @@ python3 railstest/framework/run.py run --jobs 2 \
 python3 railstest/framework/run.py compare --base old/results.json --new new/results.json
 ```
 
+For all 173 Action Pack files, start a local memcached server (the upstream
+MemCacheStore tests otherwise omit their test methods), then run:
+
+```sh
+python3 railstest/framework/run.py run --jobs 2 --require-all-pass --framework-bootstrap \
+  --reference /path/to/ruby-4.0.10/bin/ruby --binary ./mere-ruby \
+  --source /path/to/rails-v8.1.4.1 --gems /path/to/fw-gems --output /path/to/new-run \
+  --env MT_CPU=0 --env MEMCACHE_SERVERS=127.0.0.1:21347 actionpack/test
+```
+
+`MT_CPU=0` uses Rails' supported serial test execution on both sides; the
+runner still runs the two interpreters concurrently. `--require-all-pass`
+is a strict gate: every selected file must complete on both interpreters,
+with the same test inventory and no failures, errors or skips.
+Only the two known upstream files without runnable tests are recorded as EMPTY
+with zero MATCH: controller/new_base/render_xml_test.rb and the zero-byte
+journey/nodes/symbol_test.rb. Their source sizes and SHA-256 digests must match
+the locked tag. Other zero-run files fail the gate, including a MemCacheStore
+file that omits its methods because memcached is unavailable. Missing files, tests,
+unusable references and resource stops exit 1. Without
+this option the runner retains its original measurement-only exit behavior.
+The selected file inventory and gate setting are recorded in `results.json`.
+The frozen 8624fb60 evaluator measurement accounts for all 173 files with
+4,152 MATCH and no RED, recorded in
+`records/actionpack-full-8624fb60.json`. Later builds need their own validation.
+
 `check.py` holds the harness's own controls, which CI runs. They check that a
 missing, failed, duplicated or unconfirmed test never becomes MATCH, that a
 resource stop wins over a summary, that a crash after the summary is visible,
@@ -145,6 +226,14 @@ setting, a secret or a local path.
 `records/` keeps the result JSON of each recorded run. These files hold no
 local paths. Raw logs stay outside the repository.
 
+- `actionpack-integrated-summary.json`: 26 focused Action Pack files, 1091 MATCH,
+  two C API-owned RED and two verified EMPTY files. It links all six native
+  batch records. The matching runtime's complete corpus has 887/887 matches
+  with both hash modes; its VM corpus has 883 VM / 4 fallback / zero differences.
+  `actionpack-integrated-rss.json` compares two large files against main 976bb95d.
+  Full 173-file validation and fresh native installation passed on frozen
+  build 8624fb60 (4,152 MATCH); later builds need separate validation;
+  see `actionpack-plan.json` and the dated Action Pack loop record.
 - `install-c521aa58.json`: both sides' installation from the archives.
   Reference: 505.6 s, peak 1.86 GB. mere-ruby: 405.3 s, peak 716 MB.
   Both passed, and the twelve components' `lib/` match the tag.
@@ -184,3 +273,30 @@ local paths. Raw logs stay outside the repository.
   `deep_mergeable` (2). 40 of the MISSING are `xml_mini/nokogiri_engine_test.rb`
   and `nokogirisax_engine_test.rb`: requiring nokogiri stops on the VM with
   `Nokogiri::HTML is not a module`. The evaluator runs both files.
+- `actionpack-full-8624fb60.json`: all 173 Action Pack files on frozen build
+  `8624fb60` with `--require-all-pass` (see "Use" above): **4,152 MATCH**, no
+  RED, MISSING or BOTH, two EMPTY files. `actionpack-full-8624fb60-validation.json`
+  holds that build's provenance, its fresh native installation and the corpus
+  run after it.
+- `actionpack-reference-4.0.10.json`: the reference Ruby 4.0.10 installation
+  the Action Pack records ran against, and the gem specifications inside it.
+- `actionview-*`, `activemodel-*`, `activesupport-*` and `actionmailer-*`
+  records named after a change (`actionview-struct-keyword.json`,
+  `activesupport-zlib-fast-insertion.json`, ...) are the evidence of one fix
+  each, all against Ruby 4.0.10: the runtime commit and the one it is
+  compared with, the corpus in both hash modes and on the VM, the source
+  gates, the related CRuby test files, and the Rails files the change was
+  for, run before and after. They are not whole-component measurements,
+  except where a record says so:
+  - `actionview-struct-keyword.json` (`actionview_baseline_context`): all
+    64 Action View files on runtime `63213030` (2026-11-26, not a main
+    commit). Evaluator **3,155 MATCH / 48 RED / 0 MISSING / 2 BOTH**; VM
+    3,157 / 46 / 0 / 2.
+  - `actionmailer-singleton-class-super.json` (`full_actionmailer`): all 17
+    Action Mailer files, on the evaluator and on the VM alike. On runtime
+    `85d7500b` every file stopped before its tests (268 MISSING); with the
+    change, on integration runtime `d1ce15ee` (main `491cc5ca` and the
+    changes the record names, 2026-11-28), **248 MATCH / 20 RED**.
+  - `activemodel-*` records carry the 58-file Active Model baseline they
+    started from (`component_baseline_context`), with the causes of its RED
+    grouped.

@@ -1,7 +1,7 @@
 # Store generic forwarded arguments in the owning frame
 
-This branch started from main
-`2e402b9422018f27ba5cc96a9a6ae797bcd22e8a`. Final measurement follows a merge
+The historical measurements below start from main
+`2e402b9422018f27ba5cc96a9a6ae797bcd22e8a`. That measurement follows a merge
 of current main `d03cbb8371a10da6c974969606018eb91af60c84`, which includes
 the literal parser fix. Allocation-file RSS can therefore be compared with
 completed literal cases instead of timed-out child processes. The reference is clean Ruby
@@ -69,7 +69,54 @@ corpus run in sequence, one corpus sweep at a time. No full unit suite or
 Rails cold measurement is run. Read automated inline comments after the
 PR is opened and after each push.
 
-The forwarding marker overlaps the origin-state change in PR 242. After
-one of those PRs merges, merge current main into the remaining branch and
-reconcile both the private native slot and the saved keyword-origin bit.
-Retain both corpora when validating that integrated tree.
+## Review integration, 2026-12-03
+
+Merged current main `3c58e0494d2b28b3f7e1aa1211e7bd3dc678ec5e`, which
+contains PR 242 and the marked-super forwarding correction. Preserve main's
+anonymous-rest handling and pending-splat keyword provenance while using
+`*__fwd~args` consistently for the private native forwarding payload,
+including synthesized Struct wrappers. Bare super now reapplies the saved
+`__fwd~kw` bit for a native-list payload at every boundary, as main already
+does for an Array payload. A prior super may consume the transient mark.
+
+Corpus 989 adds repeated super across GC, the synthesized Struct[] wrapper,
+and both implicit and explicit super from ruby2_keywords methods into a
+parent that declares `...`. Its 26 output lines match Ruby 4.0.10 in all
+four evaluator/VM and hash-index configurations with GC stress period 32.
+`MERE_RUBY_VM=why` independently confirms that corpora 987 and 989 run on
+the VM.
+
+Fresh ordinary O2 Darwin arm64 build with current CI-pinned Mere
+`72bb0d0980f22c067c323695815c15bc20331898` and mgz
+`661a01d8bb68f5acd68e3192bd47f081d179c436`. Binary SHA-256:
+`286b9dd159b29ccef6971d2eb0c0b2b74a80e7c5b6fd0810b859c4aa7dd1e57d`.
+The current functional reference is
+`/Users/284km/.rbenv/versions/4.0.10/bin/ruby`; the historical resource
+measurements retain their separately documented clean reference and compiler.
+
+Focused validation: 10 programs, four configurations each, GC stress 32:
+corpora 235, 287, 343, 585, 958, 987, 989_native_forwarded_arguments,
+989_parenthesized_rightward_pattern_sequences, 995 and 1142.
+All 40 executions match reference stdout and exit status. 36 also match
+stderr exactly. Corpus 343's four executions emit an extra
+`... at EOL, should be parenthesized?` warning. A separate fresh O2 build of
+current main, with identical compiler/dependency pins, produces the exact
+same stdout/stderr/status in all four modes; Ruby's stderr is empty.
+This is an inherited diagnostic mismatch, not a strict 40/40 stderr pass.
+Baseline binary SHA-256:
+`fab0b54275eb8a1449cf4a0f89748a32179def424d93e7993c9cb8a94e6c1716`.
+
+StrBuf-region, GC-root, duplicate/dead-definition, method/ivar-write,
+name-spec, namespace/name-length and regexp-capture gates pass. The class
+watermark check and its negative control pass on both engines. Exact
+emitted-C bracket depth is 155 against the unchanged 1024 budget;
+record_hygiene passes (343 files), and the PR-specific diff passes whitespace checks.
+The full merge index also reports main's existing extra blank line at EOF in
+corpus 1165; that file is byte-identical to main and is not changed here.
+
+This is functional integration evidence. No new full corpus, allocation-file,
+performance or peak-memory measurement is claimed. Earlier measurements
+remain tied to b659812c/main d03cbb83 and Mere 9dec2ff6; they do not establish
+resource acceptance for this integration or compiler. The recorded higher
+allocation-file and VM literal peaks remain unresolved, and this PR stays
+draft. No PR merge or change to existing resource bounds is proposed.

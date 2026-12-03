@@ -8764,8 +8764,26 @@ escape_read_warn(pm_parser_t *parser, uint8_t flags, uint8_t flag, const char *t
 /**
  * Read the value of an escape into the buffer.
  */
+static void escape_read_inner(pm_parser_t *, pm_buffer_t *, pm_buffer_t *, uint8_t);
+
+/* Keep scanner provenance independently of Prism's public diagnostic span.
+ * Recursive control/meta reads are annotated again by their outer escape. */
 static void
 escape_read(pm_parser_t *parser, pm_buffer_t *buffer, pm_buffer_t *regular_expression_buffer, uint8_t flags) {
+    const uint8_t *start = (flags & PM_ESCAPE_FLAG_SINGLE) ? parser->current.start : parser->current.end - 1;
+    pm_list_node_t *before = parser->error_list.tail;
+    escape_read_inner(parser, buffer, regular_expression_buffer, flags);
+    pm_list_node_t *added = before ? before->next : parser->error_list.head;
+    for (; added != NULL; added = added->next) {
+        pm_diagnostic_t *diagnostic = (pm_diagnostic_t *) added;
+        if (diagnostic->diag_id != PM_ERR_ESCAPE_INVALID_UNICODE_LITERAL) {
+            diagnostic->ripper_escape_location = (pm_location_t) { .start = start, .end = diagnostic->location.end };
+        }
+    }
+}
+
+static void
+escape_read_inner(pm_parser_t *parser, pm_buffer_t *buffer, pm_buffer_t *regular_expression_buffer, uint8_t flags) {
     uint8_t peeked = peek(parser);
     switch (peeked) {
         case '\\': {
@@ -8940,7 +8958,15 @@ escape_read(pm_parser_t *parser, pm_buffer_t *buffer, pm_buffer_t *regular_expre
                 // ?\u{nnnn} character literal should contain only one codepoint
                 // and cannot be like ?\u{nnnn mmmm}.
                 if (flags & PM_ESCAPE_FLAG_SINGLE && codepoints_count > 1) {
+                    pm_list_node_t *before = parser->error_list.tail;
                     pm_parser_err(parser, extra_codepoints_start, parser->current.end - 1, PM_ERR_ESCAPE_INVALID_UNICODE_LITERAL);
+                    /* The scanner consumed every extra codepoint and its
+                     * trailing whitespace, stopping at the real closing brace.
+                     * Keep that cursor independently of the public range. */
+                    if (parser->error_list.tail != before) {
+                        ((pm_diagnostic_t *) parser->error_list.tail)->ripper_escape_location =
+                            (pm_location_t) { .start = extra_codepoints_start, .end = parser->current.end };
+                    }
                 }
 
                 if (parser->current.end == parser->end) {
@@ -9207,6 +9233,7 @@ escape_read(pm_parser_t *parser, pm_buffer_t *buffer, pm_buffer_t *regular_expre
  */
 static pm_token_type_t
 lex_question_mark(pm_parser_t *parser) {
+    pm_lex_state_t character_state = parser->lex_state;
     if (lex_state_end_p(parser)) {
         lex_state_set(parser, PM_LEX_STATE_BEG);
         return PM_TOKEN_QUESTION_MARK;
@@ -9231,7 +9258,14 @@ lex_question_mark(pm_parser_t *parser) {
         pm_buffer_t buffer;
         pm_buffer_init_capacity(&buffer, 3);
 
+        pm_list_node_t *before = parser->error_list.tail;
         escape_read(parser, &buffer, NULL, PM_ESCAPE_FLAG_SINGLE);
+        pm_list_node_t *added = before ? before->next : parser->error_list.head;
+        for (; added != NULL; added = added->next) {
+            pm_diagnostic_t *diagnostic = (pm_diagnostic_t *) added;
+            diagnostic->ripper_lex_state = (uint32_t) character_state;
+            diagnostic->ripper_has_lex_state = true;
+        }
         pm_string_owned_init(&parser->current_string, (uint8_t *) buffer.value, buffer.length);
 
         return PM_TOKEN_CHARACTER_LITERAL;
@@ -9822,6 +9856,29 @@ parser_lex(pm_parser_t *parser) {
             // We'll check if we're at the end of the file. If we are, then we
             // need to return the EOF token.
             if (parser->current.end >= parser->end) {
+                /* In the private Ripper stream, let the still-live parser
+                 * unwind an unfinished interpolation before its heredoc's
+                 * normal EOF recovery resumes the real declaration cursor.
+                 * Locals, parameter scopes and parsing context remain live.
+                 * The empty EOF marker is internal and is not source text. */
+                if (parser->ripper_lex_compat && parser->lex_modes.current->mode == PM_LEX_EMBEXPR) {
+                    size_t index = parser->lex_modes.index;
+                    pm_lex_mode_t *mode = parser->lex_modes.current;
+                    bool heredoc = false;
+                    while (index > 0) {
+                        index--;
+                        mode = index < PM_LEX_STACK_SIZE ? &parser->lex_modes.stack[index] : mode->prev;
+                        if (mode->mode == PM_LEX_HEREDOC) { heredoc = true; break; }
+                    }
+                    if (heredoc) {
+                        const uint8_t *diagnostic_start = parser->current.start;
+                        if (diagnostic_start > parser->start && diagnostic_start[-1] == '\n') diagnostic_start--;
+                        pm_parser_err(parser, diagnostic_start, parser->current.end, PM_ERR_EMBEXPR_END);
+                        parser->enclosure_nesting--;
+                        lex_mode_pop(parser);
+                        LEX(PM_TOKEN_EMBEXPR_END);
+                    }
+                }
                 // If we hit EOF, but the EOF came immediately after a newline,
                 // set the start of the token to the newline.  This way any EOF
                 // errors will be reported as happening on that line rather than
@@ -10207,6 +10264,13 @@ parser_lex(pm_parser_t *parser) {
 
                 // }
                 case '}':
+                    // Like CRuby's tSTRING_DEND, a zero-nesting right brace
+                    // keeps its actual pre-closer state and enclosure stacks.
+                    if (parser->ripper_lex_compat && parser->brace_nesting == 0 &&
+                        parser->lex_modes.current->mode != PM_LEX_EMBEXPR) {
+                        parser->brace_nesting--;
+                        LEX(PM_TOKEN_EMBEXPR_END);
+                    }
                     parser->enclosure_nesting--;
                     pm_do_loop_stack_pop(parser);
 

@@ -1,0 +1,84 @@
+# What every program on RV64 passes through, run on the emulator by
+# tools/rv64_smoke.sh (CI's rv64-build job). The lines marked `# =>` are the
+# expected output, in order; stderr must stay empty and the exit status 0.
+#
+# Startup and the exit (the CPU clock is read at both, and NKF is cleaned up
+# after at_exit) reach every program, so a refused extern there ends all of
+# them; GC.start makes one collection, which reads the CPU clock again; a
+# module body (Etc's, at require) is a catch that loses a refusal's name.
+puts 1 + 2
+# => 3
+GC.start
+p GC.count > 0
+# => true
+require "etc"
+p Math.cbrt(27.0)
+# => 3.0
+p File.stat(__FILE__).size > 0
+# => true
+p Process.clock_gettime(Process::CLOCK_MONOTONIC).is_a?(Float)
+# => true
+# There is no process CPU clock here: ruby's answers where gc.c finds none.
+GC::Profiler.enable
+GC.start
+p GC::Profiler.raw_data.last[:GC_TIME]
+# => 0.0
+begin
+  Process.clock_gettime(Process::CLOCK_PROCESS_CPUTIME_ID)
+rescue Errno::EINVAL => e
+  p e.class
+end
+# => Errno::EINVAL
+# ...nor a thread CPU clock: no other clock stands in for it
+begin
+  Process.clock_gettime(Process::CLOCK_THREAD_CPUTIME_ID)
+rescue Errno::EINVAL => e
+  p e.class
+end
+# => Errno::EINVAL
+# A child's standard three are blocking, as ruby makes them before exec. The
+# emulator's host can set O_NONBLOCK (IO.pipe does, on both ends) but can
+# neither clear nor read it, so a spawn, system or IO.popen is refused rather
+# than started with a stdout that may stop at the first full pipe. A backtick
+# runs on its one-call path; once a descriptor above 2 is held, it spawns and
+# is refused too.
+p `echo plain`
+# => "plain\n"
+null_in = File.open(File::NULL)
+null_out = File.open(File::NULL, "w")
+begin
+  system("true", in: null_in, out: null_out, err: null_out)
+  p :spawned_with_redirected_stdio
+rescue NotImplementedError => e
+  p e.class
+end
+# => NotImplementedError
+r, w = IO.pipe
+begin
+  Process.wait(spawn("true", in: null_in, out: w, err: null_out))
+  p :spawned_with_a_nonblocking_stdout
+rescue NotImplementedError => e
+  p e.class
+end
+# => NotImplementedError
+begin
+  system("true")
+  p :spawned_with_inherited_stdio
+rescue NotImplementedError => e
+  p e.class
+end
+# => NotImplementedError
+begin
+  IO.popen(["echo", "x"], &:read)
+  p :popen_ran
+rescue NotImplementedError => e
+  p e.class
+end
+# => NotImplementedError
+begin
+  `echo held`
+  p :backtick_with_a_descriptor_held
+rescue NotImplementedError => e
+  p e.class
+end
+# => NotImplementedError

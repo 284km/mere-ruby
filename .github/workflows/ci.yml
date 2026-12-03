@@ -33,7 +33,7 @@ env:
   #  on 2026-11-16, and its toolchain moved Float#step's rounding against the
   #  reference -- unittest/math_glue_check.py failed on every branch at once.
   #  The jobs name ubuntu-24.04; a move to 26.04 is a change of its own.)
-  MERE_REF: ${{ inputs.mere_ref || '9dec2ff687a08433247dbdb7729bc19c8522e538' }}
+  MERE_REF: ${{ inputs.mere_ref || '72bb0d0980f22c067c323695815c15bc20331898' }}
   RUBY_SOURCE_REF: a704b7cd95a42cc0cf5f307137bf3aac0285b915
   REF_RUBY_VERSION: "4.0.10"
   RUST_VERSION: "1.85.0"
@@ -212,6 +212,8 @@ jobs:
         run: python3 tools/string_pages_check.py --compiler .mere-compiler/_build/default/bin/mere.exe --output "$RUNNER_TEMP/string-pages-check"
       - name: Check packed GC mark membership
         run: python3 unittest/gc_marks_check.py
+      - name: Check that the class watermark keeps classes made mid-statement without the class-name scan
+        run: sh tools/class_watermark_check.sh
       - name: Check character-device writes under backpressure
         run: python3 unittest/file_device_check.py
       - name: Check bounded argument-marker allocations
@@ -275,7 +277,6 @@ jobs:
           python3 unittest/openssl_formats_check.py
           python3 unittest/openssl_reinitialize_check.py
           python3 unittest/openssl_memory_check.py --output "$RUNNER_TEMP/openssl-memory"
-          python3 unittest/openssl_wasm_check.py
       - name: Check IO read deadlines with an outer time limit
         run: python3 unittest/io_timeout_check.py
       - name: Check native math parity and bounded write deadlines
@@ -311,11 +312,15 @@ jobs:
       # libxml2) are installed with `gem install` and used, on both sides.
       # And ruby/spec's own C API specs (optional/capi) run on both: the
       # reference passes what is recorded, mere-ruby no less than is recorded.
+      # (capi_check runs twice: mere-ruby's side on the evaluator, then on the
+      #  ISeq VM with --vm -- the runs start with no MERE_RUBY_* of the step's,
+      #  so the VM has to be asked for by the flag)
       - name: Check Ruby's C API against the reference with shared C sources
         run: |
           python3 capi/tools/headers_check.py .ruby-network
           python3 capi/tools/config_probe.py --cc clang --check capi/include/ruby/config.h
           python3 tools/capi_check.py --ruby-source .ruby-network --reference "$(ruby -rrbconfig -e 'print RbConfig.ruby')" --output "$RUNNER_TEMP/capi-check"
+          python3 tools/capi_check.py --ruby-source .ruby-network --reference "$(ruby -rrbconfig -e 'print RbConfig.ruby')" --output "$RUNNER_TEMP/capi-check-vm" --vm
           python3 tools/capi_mkmf_check.py --ruby-source .ruby-network --reference "$(ruby -rrbconfig -e 'print RbConfig.ruby')" --output "$RUNNER_TEMP/capi-mkmf-check"
           python3 tools/capi_gem_check.py --reference "$(ruby -rrbconfig -e 'print RbConfig.ruby')" --output "$RUNNER_TEMP/capi-gem-check"
           python3 tools/capi_spec_check.py --ruby-source .ruby-network --reference "$(ruby -rrbconfig -e 'print RbConfig.ruby')" --output "$RUNNER_TEMP/capi-spec-check"
@@ -559,6 +564,64 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  # CRuby's tests on mere-ruby's two executions, the evaluator and the ISeq
+  # VM, compared test by test (unittest/vm_compare.sh): a test the evaluator
+  # passes and the VM does not is the VM's. On the schedule and by hand only,
+  # being two runs of the files on each side. The files are
+  # unittest/vm_compare_files.txt.
+  unittest-vm:
+    name: CRuby tests / the evaluator against the ISeq VM
+    needs: [build-macos, unittest-reference]
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.build-macos.result == 'success' && needs.unittest-reference.result == 'success' }}
+    runs-on: macos-26
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: ruby/ruby
+          ref: ${{ env.RUBY_SOURCE_REF }}
+          path: .ruby-tests
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: mere-ruby-macos
+      - uses: actions/download-artifact@v4
+        with:
+          name: ruby-reference-macos
+      - name: Ensure native reference runtime dependencies
+        run: brew install openssl@3 libyaml
+      - name: Restore exact binaries and native test extensions
+        run: |
+          chmod +x mere-ruby
+          tar -xzf reference-runtime.tar.gz
+          .reference-ruby/bin/ruby unittest/prepare_reference.rb .ruby-tests
+          echo "$GITHUB_WORKSPACE/.reference-ruby/bin" >> "$GITHUB_PATH"
+          echo "REF_RUBY_BIN=$GITHUB_WORKSPACE/.reference-ruby/bin/ruby" >> "$GITHUB_ENV"
+          arch=$(.reference-ruby/bin/ruby -rrbconfig -e 'print RbConfig::CONFIG.fetch("arch")')
+          echo "UNITTEST_REF_EXT_PATH=$GITHUB_WORKSPACE/.ruby-tests/.ext/$arch" >> "$GITHUB_ENV"
+      - name: Build CRuby's test extensions against mere-ruby's C API
+        run: |
+          python3 tools/capi_ext_build.py --ruby-source .ruby-tests --output "$RUNNER_TEMP/mere-ext"
+          echo "UNITTEST_MERE_EXT_PATH=$RUNNER_TEMP/mere-ext" >> "$GITHUB_ENV"
+      - name: Compare the evaluator and the ISeq VM test by test
+        run: |
+          ulimit -c 0
+          VM_COMPARE_OUT="$RUNNER_TEMP/vm-compare" sh unittest/vm_compare.sh .ruby-tests --list unittest/vm_compare_files.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: unittest-vm-compare
+          path: |
+            ${{ runner.temp }}/vm-compare/*.txt
+            ${{ runner.temp }}/vm-compare/*/STATUS.md
+            ${{ runner.temp }}/vm-compare/*/COVERAGE.tsv
+            ${{ runner.temp }}/vm-compare/*/tags
+          if-no-files-found: warn
+          retention-days: 14
+
   bootstrap-shards:
     name: Bootstrap tests / shard ${{ matrix.shard }}
     needs: [unittest-plan, build-macos, unittest-reference]
@@ -783,7 +846,8 @@ jobs:
     if: always()
     needs: [unittest-harness, unittest-plan, build-macos, corpus, unittest-reference,
             unittest-shards, unittest-summary, bootstrap-shards, bootstrap-summary,
-            basic-measurement, tool-shards, tool-summary, build-linux]
+            basic-measurement, tool-shards, tool-summary, build-linux, unittest-vm,
+            rv64-build, wasm-build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -813,6 +877,74 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The two targets with no C library. Each builds from the checked-out source
+  # with the pinned compiler: nothing else in CI did, and both builds broke
+  # unnoticed -- RV64 no longer compiled, and the playground's source no longer
+  # emitted while the Wasm checks kept testing the module committed under docs/.
+  rv64-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # memu's RV64 emulator (riscv-runc/rv64i_run.mere), pinned like Mere
+      MEMU_REF: 7564b4245f74451998d3385da2deafa3ef6404c4
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: ./.github/actions/setup-mere
+        with:
+          ref: ${{ env.MERE_REF }}
+      - uses: actions/checkout@v5
+        with:
+          repository: 284km/memu
+          ref: ${{ env.MEMU_REF }}
+          path: .memu
+          persist-credentials: false
+      - name: Compile for RV64 and run the smoke program on the emulator
+        run: |
+          MERE="$GITHUB_WORKSPACE/.mere-compiler/_build/default/bin/mere.exe" \
+            MEMU="$GITHUB_WORKSPACE/.memu" sh tools/rv64_smoke.sh
+
+  wasm-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: ./.github/actions/setup-mere
+        with:
+          ref: ${{ env.MERE_REF }}
+      - name: Install wabt
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends wabt
+      - name: Emit the playground's module from the checked-out source
+        run: |
+          set -eu
+          nt=$(sh tools/nothreads_tree.sh)
+          if ! .mere-compiler/_build/default/bin/mere.exe -w "$nt/main.mere" > "$RUNNER_TEMP/mere-ruby.wat" 2> "$RUNNER_TEMP/wasm.err"; then
+            grep -v '^warning' "$RUNNER_TEMP/wasm.err" | grep -m20 -E 'error|-->'
+            exit 1
+          fi
+          wat2wasm --enable-tail-call --debug-names "$RUNNER_TEMP/mere-ruby.wat" -o "$RUNNER_TEMP/mere-ruby.wasm"
+          rm -rf "$nt"
+      # (unoptimized: docs/build.sh runs wasm-opt from binaryen 132 for the
+      #  page, which apt's binaryen cannot read; these checks pass on either)
+      - name: Check the module against the page's host
+        env:
+          SMOKE_WASM: ${{ runner.temp }}/mere-ruby.wasm
+        run: sh tools/wasm_page_check.sh
+      # ...and the module the published page actually loads, as committed
+      # (docs/build.sh rebuilds it): the same checks, on what visitors run
+      - name: Check the committed page module
+        run: sh tools/wasm_page_check.sh
+
   build-linux:
     # Keep the measured reference target: Ubuntu 26.04's GCC-built Ruby fuses
     # Float#step operations that the 24.04 x86-64 baseline evaluates separately.
@@ -831,12 +963,7 @@ jobs:
       # Native gem checks build nokogiri against these system libraries, and
       # sqlite3 against the system's SQLite.
       - name: Ensure libxml2, libxslt and SQLite build dependencies
-        run: |
-          if ! pkg-config --exists libxml-2.0 libxslt sqlite3; then
-            sudo apt-get update
-            sudo apt-get install -y libxml2-dev libxslt1-dev libsqlite3-dev
-          fi
-          pkg-config --exists libxml-2.0 libxslt sqlite3
+        run: sh tools/linux_build_deps.sh --with-gem-libraries
       - uses: ./.github/actions/setup-mere
         with:
           ref: ${{ env.MERE_REF }}
@@ -862,6 +989,7 @@ jobs:
           python3 capi/tools/headers_check.py .ruby-network
           python3 capi/tools/config_probe.py --cc clang --check capi/include/ruby/config.h
           python3 tools/capi_check.py --ruby-source .ruby-network --reference "$(ruby -rrbconfig -e 'print RbConfig.ruby')" --output "$RUNNER_TEMP/capi-check"
+          python3 tools/capi_check.py --ruby-source .ruby-network --reference "$(ruby -rrbconfig -e 'print RbConfig.ruby')" --output "$RUNNER_TEMP/capi-check-vm" --vm
           python3 tools/capi_mkmf_check.py --ruby-source .ruby-network --reference "$(ruby -rrbconfig -e 'print RbConfig.ruby')" --output "$RUNNER_TEMP/capi-mkmf-check"
           python3 tools/capi_gem_check.py --reference "$(ruby -rrbconfig -e 'print RbConfig.ruby')" --output "$RUNNER_TEMP/capi-gem-check"
       - name: Check pinned NKF engine, original contracts and resource ownership

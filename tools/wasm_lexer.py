@@ -4,12 +4,40 @@
 The native lexer builds Cons(token, lex(rest)) on its large C stack. In Wasm
 each recursive call also reserves the lexer's many locals. Collect one piece
 at a time, preserving the original lexer and its nested interpolation calls.
+
+tc_strip and number_nls_go below are REWRITTEN copies of m_parse.mere's own
+(an accumulator instead of `Cons (x, f rest)`), so a change to either original
+has to be carried into its copy here -- nothing else says so. When the
+original number_nls_go stopped calling tc_number and tc_number was removed
+(00145fd8), this copy kept calling it and the Wasm build stopped at "unbound
+variable: tc_number" for days. Each
+original's text is pinned by its SHA-256 below, and a different one stops here
+naming the function, before the copy can silently disagree with it.
 """
+from hashlib import sha256
 from pathlib import Path
 import sys
 
+# The originals each copy below was written from: m_parse.mere's text from
+# the first line to the end mark. When one changes, rewrite its copy to match,
+# then record the new hash (the message prints it).
+ORIGINALS = {
+    'tc_strip': ('let rec tc_strip =', '\n// CRLF',
+                 'f4c766e9e94299c9e384faa48610a00f30f17283cb669cd898119acfeacc7805'),
+    'number_nls_go': ('let rec number_nls_go =', '\n// `eval(code',
+                      '7a5d2ac2c31d948dfba604161bfaf47f8872e42fb32bc3a3c36cc7e24973042c'),
+}
+
 path = Path(sys.argv[1]) / 'm_parse.mere'
 source = path.read_text()
+for name, (first, end, pinned) in ORIGINALS.items():
+    assert source.count(first) == 1, f'm_parse.mere has {source.count(first)} definitions of {name}'
+    start = source.index(first)
+    seen = sha256(source[start:source.index(end, start)].encode()).hexdigest()
+    if seen != pinned:
+        sys.exit(f'tools/wasm_lexer.py: m_parse.mere\'s {name} changed (sha256 {seen});\n'
+                 f'  its Wasm copy here is out of date. Carry the change into the copy, then\n'
+                 f'  record the new hash in ORIGINALS.')
 anchor = 'let rec lex_go = fn (s: str) -> fn (i: int) ->\n'
 assert source.count(anchor) == 1
 wrapper = '''let wasm_lex_source = map_new ();
@@ -60,8 +88,8 @@ source = source[:start] + '''let rec wasm_number_nls = fn (s: str) -> fn toks ->
   | Nil -> wasm_lex_reverse acc Nil
   | Cons (TNL o, r) ->
     let ln = line + nl_count_to s off o 0 in
-    let _ = tc_number (str_of_int o) ln in
-    wasm_number_nls s r (if o > off then o else off) ln (Cons (TNL ln, acc))
+    let marker9 = (if map_len tc_off > 0 then tc_move (str_of_int o) ln else ln) in
+    wasm_number_nls s r (if o > off then o else off) ln (Cons (TNL marker9, acc))
   | Cons (t, r) -> wasm_number_nls s r off line (Cons (t, acc));
 let number_nls_go = fn (s: str) -> fn toks -> fn (off: int) -> fn (line: int) -> wasm_number_nls s toks off line Nil;
 ''' + source[end:]

@@ -22,6 +22,60 @@ end
 A = ApiFixture
 check(said == '')
 
+# C ancestry operations bypass receiver overrides and module callbacks.
+[Module, Class.new(Module)].each do |kind|
+  3.times do |operation|
+    mod = kind.new
+    mod.module_eval { def native_mixin_marker = 42 }
+    [:append_features, :included, :prepend_features, :prepended, :extend_object, :extended].each do |hook|
+      mod.define_singleton_method(hook) { |*args| raise "native mixin called Ruby hook" }
+    end
+    target = operation == 2 ? Object.new : Class.new
+    [:include, :prepend, :extend, :singleton_class].each do |method|
+      target.define_singleton_method(method) { |*args| raise "native mixin dispatched Ruby override" }
+    end
+    check(A.native_mixin(target, mod, operation).equal?(target))
+    check((operation == 2 ? target : target.new).native_mixin_marker == 42)
+  end
+end
+
+# Native insertion refuses refinement arguments without leaking their methods.
+native_refinery = Module.new do
+  refine(String) { def native_refinement_leak = 123 }
+end
+native_refinement = native_refinery.refinements.first
+3.times do |operation|
+  target = operation == 2 ? String.new : Class.new(String)
+  ancestry = operation == 2 ? target.singleton_class : target
+  original_ancestors = ancestry.ancestors
+  error = raises(ArgumentError) { A.native_mixin(target, native_refinement, operation) }
+  check(error.message == "refinement module is not allowed")
+  check(ancestry.ancestors == original_ancestors)
+  check(!(operation == 2 ? target : target.new).respond_to?(:native_refinement_leak))
+  frozen_target = (operation == 2 ? Object.new : Class.new).freeze
+  raises(FrozenError) { A.native_mixin(frozen_target, native_refinement, operation) }
+end
+# The C API still permits an ordinary module to be inserted into a refinement.
+2.times do |operation|
+  plain_module = Module.new
+  A.native_mixin(native_refinement, plain_module, operation)
+  check(native_refinement.ancestors.include?(plain_module))
+end
+
+# Native flags never call a Ruby predicate, including during mirror refresh.
+[-> { Class.new }, -> { Module.new }, -> { Object.new }, -> { +'' },
+ -> { [] }, -> { {} }, -> { proc {} }, -> { binding }].each do |factory|
+  owner = factory.call
+  $frozen_flag_queries = 0
+  owner.define_singleton_method(:frozen?) { $frozen_flag_queries += 1; false }
+  check(!A.frozen_flags(owner, 0))
+  owner.freeze
+  check(A.frozen_flags(owner, 0))
+  check(A.frozen_flags(factory.call, 1))
+  check(A.frozen_flags(factory.call, 2) { |value| value.freeze })
+  check($frozen_flag_queries == 0)
+end
+
 # C's constant APIs also accept hidden cache names, as io-console's
 # IO.console does. Ruby's own constant lookup must continue to reject them.
 class HiddenConstParent; end
@@ -98,6 +152,9 @@ check([s1, s2] == ['Xbc', 'Ybc'])
 class OverArray < Array
   def push(*) = :intercepted
   def [](*) = :intercepted
+  def []=(*)
+    :intercepted
+  end
 end
 class OverString < String
   def <<(other) = :intercepted
@@ -129,6 +186,59 @@ check(oh.fetch(:k) == 1)
 oo = OverObject.new
 A.freeze(oo)
 check(oo.frozen?)
+# rb_ary_store and rb_obj_freeze are ruby's operations, with no method called
+# (an Array at its end is appended and a String, an Array or a Hash frozen by
+# a flag here; anything else is the builtin's call): at the end, past it
+# (nil between), in the middle, from the end, too far from the end, on a
+# frozen Array; a subclass's #[]= and #freeze are not called
+check(A.store([1, 2], 2, 3) == [1, 2, 3] && A.store([1], 3, 4) == [1, nil, nil, 4])
+check(A.store([1, 2, 3], 1, :b) == [1, :b, 3] && A.store([1, 2, 3], -1, :z) == [1, 2, :z])
+e = raises(IndexError) { A.store([1, 2], -3, 0) }
+check(e.message == 'index -3 too small for array; minimum: -2')
+e = raises(FrozenError) { A.store([1, 2].freeze, 2, 3) }
+check(e.message == "can't modify frozen Array: [1, 2]")
+ox = OverArray.new
+check(A.store(ox, 0, :a).to_a == [:a] && A.store(ox, 1, :b).to_a == [:a, :b])
+fa = [1]
+fh = { a: 1 }
+fs = +'s'
+A.freeze(fa); A.freeze(fh); A.freeze(fs)
+check(fa.frozen? && fh.frozen? && fs.frozen?)
+e = raises(FrozenError) { fs << 'x' }
+check(e.message == "can't modify frozen String: \"s\"")
+list, len, last, frozen = A.row(5)
+check(list == [0, 'text', 2, 'text', 4] && len == 5 && last == 4 && frozen && list.frozen?)
+check(list[1].frozen? && A.row(0) == [[], 0, nil, true])
+# rb_thread_current is Thread.current, and rb_thread_local_aref reads what
+# Thread#[]= wrote -- a Fiber's own in a Fiber, another thread's of another
+# thread -- with no method looked up: a Thread subclass's #[] is not what C
+# reads (CRuby looks none up either)
+check(A.thread_current.equal?(Thread.current))
+Thread.current[:api_tl] = 41
+Thread.current[:api_false] = false
+check(A.thread_aref(Thread.current, :api_tl) == 41 && A.thread_aref(Thread.current, :api_none).nil?)
+check(A.thread_aref(Thread.current, :api_false) == false)
+check(Fiber.new { Thread.current[:api_tl] = 7; [A.thread_aref(Thread.current, :api_tl), A.thread_current.equal?(Thread.current)] }.resume == [7, true])
+check(A.thread_aref(Thread.current, :api_tl) == 41)
+api_t = Thread.new { Thread.current[:api_tl] = 5; A.thread_current }
+check(api_t.value.equal?(api_t) && A.thread_aref(api_t, :api_tl) == 5)
+class OverThread < Thread
+  def [](*) = :intercepted
+end
+api_ot = OverThread.new { Thread.current[:api_tl] = 6 }
+api_ot.join
+check(api_ot[:api_tl] == :intercepted && A.thread_aref(api_ot, :api_tl) == 6)
+# rb_default_internal_encoding answers what Encoding.default_internal was
+# last set to, nil when it was cleared
+verbose = $VERBOSE
+$VERBOSE = nil
+before = Encoding.default_internal
+Encoding.default_internal = 'ISO-8859-1'
+check(A.default_internal == Encoding::ISO_8859_1)
+Encoding.default_internal = nil
+check(A.default_internal.nil?)
+Encoding.default_internal = before
+$VERBOSE = verbose
 check(A.kind_of(oo, String) == false)
 single = [1]
 def single.push(*) = :intercepted
@@ -290,6 +400,13 @@ check(A.class_of(SubString.new('x')) == SubString)
 check(A.class_of(SubArray.new([1])) == SubArray)
 check(A.class_of(SubHash.new) == SubHash)
 check(A.class_of('plain') == String && A.class_of([]) == Array && A.class_of({}) == Hash)
+# CLASS_OF of a class is its metaclass, which CRuby makes with every class,
+# and a class variable of a module it includes is read through it
+# (cgi/escape's @@accept_charset)
+module CvarM; @@cv = :from_module; end
+class CvarC; include CvarM; end
+check(A.class_of(CvarC) == CvarC.singleton_class && A.class_of(CvarC).singleton_class?)
+check(A.cvar_of_class_of(CvarC, '@@cv') == :from_module)
 # (what io-console and prism asked for: ruby_version is RUBY_VERSION; the
 #  write IO of a plain IO is itself; nothing is pending before a read, and
 #  what a partial read left buffered is)
@@ -674,4 +791,145 @@ check(A.capacity(s) == 5000 && s == 'abc')
 buf = String.new
 File.open(__FILE__) { |f| f.read(70000, buf) }
 check(A.capacity(buf) == 70000 && buf == File.binread(__FILE__))
+# What C holds only in its locals survives every collection the requests it
+# makes can run (mr_up's safepoint): a String and an Array C made, across
+# 120 Strings made and dropped and 120 calls -- and the same with the call
+# paused halfway in a Fiber while the program makes garbage and collects.
+digits = (0...120).sum { |i| i.to_s.size }
+names = (0...8).map { |i| "e#{i}" }
+held, ary, sum = A.hold_locals(120)
+check(held == 'held-string' && ary == names && sum == digits)
+paused = Fiber.new { A.hold_locals(120) { |i| Fiber.yield(i) } }
+check(paused.resume == 60)
+junk = (0...200).map { |i| ('x' * 4096) + i.to_s }
+junk = nil
+GC.start
+held, ary, sum = paused.resume
+check(held == 'held-string' && ary == names && sum == digits && !paused.alive?)
+# What C writes into a frozen String's buffer is that String's bytes, as in
+# ruby: the write-back raised FrozenError out of the C call instead
+s = (+'abc').freeze
+seen, same = A.write_frozen(s)
+check(seen == 'Zbc' && same.equal?(s) && s == 'Zbc' && s.frozen?)
+# A long C call that makes its garbage through the C API alone is collected
+# in as it goes, as ruby's malloc limit collects in it: with no Ruby
+# statement in it there was no safepoint here, and puma's parser held
+# gigabytes until it returned (mr_up's safepoint)
+joined, collections = A.join_in_c(400)
+check(joined == (['test'] * 400).join(', ') && collections > 0)
+# What C was lent stays where it was and as it was across the collections in
+# the middle of the call that was lent it, and what C holds only in its
+# locals outlives them: a String past any struct's room (its own buffer)
+# and one in the struct, each with collections in the call
+[+('lent' * 25_000), +'short'].each do |s|
+  rest = s[1..]
+  same, intact, held, ary, seen, collections = A.lent_across_collections(s, 400)
+  check(same && intact && held == 'held-only-in-c' && ary == %w[a b] && collections > 0)
+  check(seen == 'W' + rest && s == 'W' + rest)
+end
+# (last: they grow the heap by tens of megabytes, and join_in_c above counts
+#  the collections a long C call makes in a heap the size it is there)
+# Strings of a megabyte and more, whose buffers in C are mapped: made by C
+# (rb_str_new(NULL, n)), written through RSTRING_PTR, cut down to a few bytes
+# and grown again (a mapped buffer to malloc's and back), and grown by
+# rb_str_cat past the bound; each reads back in Ruby as C left it, and many
+# made and dropped in a row are let go (a collection between them)
+mb = 1 << 20
+check(A.big_new(3 * mb, 122) == 'z' * (3 * mb))
+big_s = 'a' * (2 * mb)
+check(A.big_fill(big_s, 113).equal?(big_s) && big_s == 'q' * (2 * mb))
+A.big_resize(big_s, 10, 0)
+check(big_s == 'q' * 10)
+A.big_resize(big_s, 3 * mb, 114)
+check(big_s.bytesize == 3 * mb && big_s.start_with?('q' * 10) && big_s.end_with?('rrr') && big_s.count('r') == 3 * mb - 10)
+check(A.big_cat(+'x', 600).bytesize == 1 + 600 * 4096)
+check((1..40).all? { |i| s = A.big_new(mb + i, 65 + i % 26); GC.start if i % 8 == 0; s.bytesize == mb + i && s.getbyte(mb) == 65 + i % 26 })
+check(Array.new(6) { |i| A.big_fill('b' * (mb + i), 100 + i) }.each_with_index.all? { |s, i| s == (100 + i).chr * (mb + i) })
+# rb_str_new(NULL, n) of a big n is made in its C struct and reaches Ruby
+# when C has written it: Ruby reads the first half C wrote, then both halves
+# after C wrote more, then what rb_str_resize / rb_str_set_len /
+# rb_str_modify left; a data object that holds one alone keeps it across
+# collections; one a stopped Fiber holds survives a collection
+zn = 3 * mb
+# (only what C wrote is compared: CRuby leaves the rest of rb_str_new(NULL, n)
+#  as malloc gave it)
+peek = ->(s) { [s.bytesize, s.byteslice(0, zn / 2) == 'a' * (zn / 2)] }
+seen, again, zs = A.zeroed_steps(zn, peek, :none)
+check(seen == [zn, true] && again == [zn, true] && zs == 'a' * (zn / 2) + 'b' * (zn - zn / 2))
+_, _, zs = A.zeroed_steps(zn, peek, :resize)
+check(zs == 'r' + 'a' * (zn / 4 - 1))
+_, _, zs = A.zeroed_steps(zn, peek, :set_len)
+check(zs.bytesize == zn - 1 && zs.end_with?('bbs') && zs.start_with?('aaa'))
+_, _, zs = A.zeroed_steps(zn, peek, :modify)
+check(zs.bytesize == zn && zs.start_with?('am') && zs.end_with?('bb'))
+zh = A.zeroed_holder(zn, 104)
+3.times { GC.start; 'x' * 1000 }
+check(A.zeroed_held(zh) == 'h' * zn)
+zf = Fiber.new { z = A.zeroed_holder(zn, 102); Fiber.yield; A.zeroed_held(z) }
+zf.resume
+2.times { GC.start }
+check(zf.resume == 'f' * zn)
+check((1..12).all? { |i| _, _, z = A.zeroed_steps(mb + i, ->(s) { s.bytesize }, :none); GC.start if i % 4 == 0; z.bytesize == mb + i && z.getbyte(0) == 97 && z.getbyte(mb + i - 1) == 98 })
+# A String C appends to, 32 KiB at a time, Ruby seeing it after each piece:
+# past 64 KiB only the tail goes to the interpreter (MR_STR_CAT) while
+# neither side has written what was there. Each case writes it once, from
+# Ruby (rat, rhow) or from C (at, how), and the String is compared after
+# every piece with the same steps done to a String of Ruby's own.
+cat_chunk = ->(i) { ((97 + i % 26).chr * 32768).b }
+cat_run = lambda do |steps, at, how, rat, rhow, start = nil|
+  exp = start ? start.b : ''.b
+  ok = true
+  peek = lambda do |s, i|
+    if i == at
+      case how
+      when :middle then exp.setbyte(100, 77) if exp.bytesize > 100
+      when :set_len then exp = exp.byteslice(0, exp.bytesize - 1000) if exp.bytesize > 1000
+      when :resize then exp = exp.byteslice(0, exp.bytesize / 2)
+      end
+    end
+    exp << cat_chunk.(i)
+    ok &&= s.b == exp
+    if i == rat
+      case rhow
+      when :lshift then s << 'R' * 10; exp << 'R' * 10
+      when :aset then s[5] = 'Z'; exp.setbyte(5, 90)
+      when :replace then s.replace('q' * 70000); exp = ('q' * 70000).b
+      when :force_encoding then s.force_encoding(Encoding::UTF_8)
+      when :clear then s.clear; exp = ''.b
+      when :dup then t = s.dup; t << 'x'; t[0] = 'y'
+      when :gc then GC.start
+      end
+    end
+  end
+  r = A.cat_steps(start, steps, peek, at, how)
+  [ok && r.b == exp, r]
+end
+[[-1, :none, -1, :none], [-1, :none, 4, :lshift], [-1, :none, 4, :aset], [-1, :none, 4, :replace],
+ [-1, :none, 4, :clear], [-1, :none, 4, :dup], [-1, :none, 3, :gc], [4, :middle, -1, :none],
+ [4, :set_len, -1, :none], [4, :resize, -1, :none], [5, :middle, 2, :lshift]].each do |at, how, rat, rhow|
+  check(cat_run.(8, at, how, rat, rhow)[0])
+end
+ok, r = cat_run.(8, -1, :none, 4, :force_encoding)
+check(ok && r.encoding == Encoding::UTF_8)
+# (from a String Ruby made, and from an unfrozen dup of a frozen one)
+check(cat_run.(6, -1, :none, 3, :lshift, +('f' * 70000))[0])
+check(cat_run.(6, -1, :none, 2, :aset, +('g' * 70000).freeze)[0])
+# C appends through the struct and buffer it kept across a call in which
+# Ruby changed a byte: Ruby's byte stays, and C's bytes follow it
+kept = 'k' * 100000
+seen = A.cat_kept(kept, ->(s) { s.setbyte(5, 90) })
+check(seen == 90 && kept.bytesize == 104096 && kept.getbyte(0) == 87 && kept.getbyte(5) == 90 && kept.getbyte(4) == 107 && kept.end_with?('t' * 4096) && kept.byteslice(99999, 2) == 'kt')
+# a data object's String, appended to in calls with collections between
+zc = A.cat_holder(20)
+3.times { GC.start; 'x' * 1000 }
+check(A.cat_held_more(zc, 20, 108) == 'k' * 81920 + 'l' * 81920)
+2.times { GC.start }
+r = A.cat_held_more(zc, 4, 109)
+check(r.bytesize == 180224 && r.end_with?('m' * 16384) && r.start_with?('k' * 81920))
+# ...and one a stopped Fiber holds across collections, then appended to
+zf = Fiber.new { z = A.cat_steps(nil, 4, ->(s, i) {}, -1, :none); Fiber.yield; A.cat_steps(z, 4, ->(s, i) {}, -1, :none) }
+zf.resume
+2.times { GC.start }
+r = zf.resume
+check(r.bytesize == 8 * 32768 && r.byteslice(0, 32768) == 'a' * 32768 && r.byteslice(4 * 32768, 32768) == 'a' * 32768 && r.byteslice(3 * 32768, 1) == 'd')
 puts "api contracts: #{$count} passed"
