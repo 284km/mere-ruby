@@ -120,7 +120,8 @@ for label, text, expected_error in controls:
     (out / (label + '.stdout')).write_text(result.stdout)
     (out / (label + '.stderr')).write_text(result.stderr)
     if expected_error is None:
-        assert result.returncode == 0 and not result.stderr, result
+        assert (result.returncode == 0 and not result.stderr
+                and result.stdout == "candidate kinds and both unset-watermark readers preserve their domains\n0\n"), result
     else:
         assert result.returncode != 0 and expected_error in result.stderr, result
     print(label, 'control passed', flush=True)
