@@ -12375,13 +12375,13 @@ and builtin_iter_raw = fn world -> fn encl -> fn theblk -> fn (recv: Val) -> fn 
     // compare_by_identity flag (ruby's rule for every derived hash).
     else if (str_len name == 6 && str_eq name "select") || (str_len name == 6 && str_eq name "filter") || (str_len name == 6 && str_eq name "reject") then
       (let src9 = (match recv with VHsh h9 -> h9 | _ -> 0) in
-       match hash_filter world encl theblk xs Nil (if (str_len name == 6 && str_eq name "reject") then false else true) with
+       match hash_filter_entries world encl theblk src9 xs (if (str_len name == 6 && str_eq name "reject") then false else true) with
        | FNext r9 -> (let _ = hcbi_copy src9 r9 in iter_result (FNext r9) recv)
        | other -> iter_result other recv)
     else if (str_len name == 16 && str_eq name "transform_values") then
       // the identity flag rides along, the DEFAULT does not (ruby 3.2).
       (let src9 = (match recv with VHsh h9 -> h9 | _ -> 0) in
-       let r9 = mkhash (hash_tv world encl theblk xs) in
+       let r9 = hash_tv_entries world encl theblk src9 xs in
        let _ = hcbi_copy src9 r9 in
        iter_result (FNext r9) recv)
     // two old keys that transform to the SAME new key collapse to one pair,
@@ -12489,23 +12489,7 @@ and builtin_iter_raw = fn world -> fn encl -> fn theblk -> fn (recv: Val) -> fn 
     else if (str_len name == 17 && str_eq name "transform_values!") then
       (match recv with
        | VHsh hid ->
-         (let rec rv9 = fn (zs: Val list) -> fn (acc: Val list) -> (match zs with Nil -> acc | Cons (h9, t9) -> rv9 t9 (Cons (h9, acc))) in
-          let rec go9 = fn (ys: Val list) -> fn (done9: Val list) ->
-            (match ys with
-             | Cons (k9, Cons (v9, t9)) ->
-               (match run_block world encl theblk (Cons (v9, Nil)) with
-                | FBreak bv9 -> (true, bv9, list_append (rv9 done9 Nil) ys)
-                | FReturn r9 -> (true, r9, list_append (rv9 done9 Nil) ys)
-                | f9 ->
-                  (let nv9 = flow_value f9 in
-                   let _ = (if val_frozen_mut recv
-                            then (let _ = hset hid (list_append (rv9 done9 Nil) ys) in hash_frz_after_block world recv)
-                            else ()) in
-                   go9 t9 (Cons (nv9, Cons (k9, done9)))))
-             | _ -> (false, VNil, rv9 done9 Nil)) in
-          let (broke9, bv9, out9) = go9 xs Nil in
-          let _ = hset hid out9 in
-          if broke9 then bv9 else recv)
+         hash_tv_ip_entries world encl theblk recv hid xs
        | _ -> recv)
     else if (str_len name == 8 && str_eq name "each_key") then iter_each_result (hash_each_one world encl theblk xs true) recv
     else if (str_len name == 10 && str_eq name "each_value") then iter_each_result (hash_each_one world encl theblk xs false) recv
@@ -12520,12 +12504,14 @@ and builtin_iter_raw = fn world -> fn encl -> fn theblk -> fn (recv: Val) -> fn 
        //   while reject! / select! / uniq! / flatten! returned self either way.
        let bang = (str_len name == 7 && str_eq name "reject!") || (str_len name == 7 && str_eq name "select!") || (str_len name == 7 && str_eq name "filter!") in
        let before = val_list_len xs in
-       let f = hash_filter world encl theblk xs Nil keep in
+       let src9 = (match recv with VHsh h9 -> h9 | _ -> 0) in
+       let f = hash_filter_entries world encl theblk src9 xs keep in
        let changed = (match f with
                       | FNext (VHsh nid) ->
                         let after = val_list_len (hderef nid) in
                         let _ = (if before == after then () else hash_frz_after_block world recv) in
-                        let _ = (match recv with VHsh hid -> hset hid (hderef nid) | _ -> ()) in
+                        let _ = hcbi_copy src9 (VHsh nid) in
+                        let _ = (match recv with VHsh hid -> hreplace_shared hid nid | _ -> ()) in
                         not (before == after)
                       | _ -> false) in
        if bang && not changed then (match f with FNext _ -> VNil | other -> iter_each_result other recv)
@@ -14243,6 +14229,90 @@ and hash_filter = fn world -> fn encl -> fn theblk -> fn (xs: Val list) -> fn (a
                hash_filter world encl theblk t (if take then Cons (v, Cons (k, acc)) else acc) keep)
      | Nil -> FNext (mkhash (val_rev acc Nil)))
 
+// Keep metadata by original row position while callbacks run. A key's current
+// digest, or its object identity alone, cannot identify a historical entry.
+and hash_filter_entries = fn world -> fn encl -> fn theblk -> fn (hid: int) -> fn (xs: Val list) -> fn (keep: bool) ->
+  if not (hentry_tracked hid) then hash_filter world encl theblk xs Nil keep
+  else region HFLT {
+    let saved9 = hentry_snapshot hid in
+    match saved9 with
+    | None -> hash_filter world encl theblk xs Nil keep
+    | Some rows9 ->
+      (let finish9 = fn (acc9: Val list) -> fn (count9: int) ->
+         (let out9 = mkhash Nil in
+          let _ = (match out9 with VHsh dst9 -> hset_saved_entries dst9 (val_rev acc9 Nil) saved9 | _ -> ()) in
+          FNext out9) in
+       let rec go9 = fn (ys9: Val list) -> fn (acc9: Val list) -> fn (i9: int) -> fn (count9: int) ->
+         (match ys9 with
+          | Cons (k9, Cons (v9, tail9)) ->
+            (match run_block world encl theblk (Cons (k9, Cons (v9, Nil))) with
+             | FBreak value9 -> FBreak value9
+             | FReturn value9 -> FReturn value9
+             | flow9 ->
+               (let take9 = truthy (flow_value flow9) == keep in
+                let _ = (if take9 && i9 != count9 then vec_set rows9 count9 (vec_get rows9 i9) else ()) in
+                go9 tail9 (if take9 then Cons (v9, Cons (k9, acc9)) else acc9)
+                    (i9 + 1) (if take9 then count9 + 1 else count9)))
+          | _ -> finish9 acc9 count9) in
+       go9 xs Nil 0 0)
+  }
+and hash_tv_entries = fn world -> fn encl -> fn theblk -> fn (hid: int) -> fn (xs: Val list) ->
+  if not (hentry_tracked hid) then mkhash (hash_tv world encl theblk xs)
+  else region HTVC {
+    let saved9 = hentry_snapshot hid in
+    let pairs9 = hash_tv world encl theblk xs in
+    let out9 = mkhash Nil in
+    let _ = (match out9 with VHsh dst9 -> hset_saved_entries dst9 pairs9 saved9 | _ -> ()) in
+    out9
+  }
+and hash_tv_ip_entries = fn world -> fn encl -> fn theblk -> fn (recv: Val) -> fn (hid: int) -> fn (xs: Val list) ->
+  if hentry_tracked hid then region HTVI {
+    hash_tv_ip_saved world encl theblk recv hid xs (hentry_snapshot hid)
+  } else hash_tv_ip_saved world encl theblk recv hid xs None
+and hash_tv_ip_saved = fn world -> fn encl -> fn theblk -> fn (recv: Val) -> fn (hid: int) -> fn (xs: Val list) -> fn saved9 ->
+  let rec rv9 = fn (ys9: Val list) -> fn (acc9: Val list) ->
+    match ys9 with Nil -> acc9 | Cons (h9, t9) -> rv9 t9 (Cons (h9, acc9)) in
+  let rec go9 = fn (ys9: Val list) -> fn (done9: Val list) ->
+    (match ys9 with
+     | Cons (k9, Cons (v9, t9)) ->
+       (match run_block world encl theblk (Cons (v9, Nil)) with
+        | FBreak value9 -> (true, value9, list_append (rv9 done9 Nil) ys9)
+        | FReturn value9 -> (true, value9, list_append (rv9 done9 Nil) ys9)
+        | flow9 ->
+          (let value9 = flow_value flow9 in
+           let _ = (if val_frozen_mut recv then
+                      (let _ = hset_saved_entries hid (list_append (rv9 done9 Nil) ys9) saved9 in
+                       hash_frz_after_block world recv) else ()) in
+           go9 t9 (Cons (value9, Cons (k9, done9)))))
+     | _ -> (false, VNil, rv9 done9 Nil)) in
+  let (broke9, value9, out9) = go9 xs Nil in
+  let _ = hset_saved_entries hid out9 saved9 in
+  if broke9 then value9 else recv
+and hash_compact_store_from = fn (src9: int) -> fn (dst9: int) -> fn (original9: Val list) -> fn (out9: Val list) ->
+  if not (hentry_tracked src9) then hset dst9 out9
+  else region HCMP {
+    let saved9 = hentry_snapshot src9 in
+    let _ = (match saved9 with
+      | None -> ()
+      | Some rows9 ->
+        (let rec select9 = fn (ys9: Val list) -> fn (i9: int) -> fn (count9: int) ->
+           (match ys9 with
+            | Cons (_, Cons (value9, tail9)) ->
+              (let take9 = (match value9 with VNil -> false | _ -> true) in
+               let _ = (if take9 && i9 != count9 then vec_set rows9 count9 (vec_get rows9 i9) else ()) in
+               select9 tail9 (i9 + 1) (if take9 then count9 + 1 else count9))
+            | _ -> count9) in
+         let _ = select9 original9 0 0 in ())) in
+    hset_saved_entries dst9 out9 saved9
+  }
+and hash_compact_copy = fn (hid: int) -> fn (xs: Val list) ->
+  let pairs9 = hash_drop_nil xs in
+  if not (hentry_tracked hid) then mkhash pairs9
+  else
+    (let out9 = mkhash Nil in
+     let _ = (match out9 with VHsh dst9 -> hash_compact_store_from hid dst9 xs pairs9 | _ -> ()) in
+     out9)
+
 // core methods on primitive receivers (String / Array / Hash / Integer),
 // all non-mutating. Indexing (`[]`) and the read-heavy Enumerable methods
 // live here; block-taking iterators live in builtin_iter.
@@ -15755,6 +15825,15 @@ and hash_read_native = fn env -> fn world -> fn blk -> fn (recv: Val) -> fn (arg
            if same9 then (true, value9) else lookup9 rest9)
         | _ -> (false, VNil)) in
      let (found9, value9) = (if identity9 then (hash_haskey_x true pairs9 key9, hash_get_x true pairs9 key9)
+                            else if not needs9 && hentry_tracked hid9 then
+                              (if hentry_query hid9 key9 then hentry_lookup hid9 false pairs9 key9
+                               else if hidx_use hid9 then
+                                 (let digest9 = hkey_dig hid9 key9 in
+                                  if str_eq digest9 "" then lookup9 pairs9
+                                  else
+                                    (let found9 = hidx_has hid9 digest9 && hix_key_now false pairs9 key9 in
+                                     (found9, if found9 then hidx_get hid9 digest9 else VNil)))
+                               else lookup9 pairs9)
                             else lookup9 pairs9) in
      if found9 then value9
      else invoke_val_c env world blk recv "default" (Cons (key9, Nil)) false)
@@ -19781,6 +19860,10 @@ and invoke_val_c0_inner = fn env -> fn world -> fn blk -> fn (recv0: Val) -> fn 
           && (match recv with VHsh _ -> true | _ -> false)
           && prim_native_wanted world recv name then
     hash_values_at_native env world blk recv args
+  else if (str_eq name "merge" || str_eq name "merge!" || str_eq name "update")
+          && hash_merge_needs_entries recv name args
+          && prim_native_wanted world recv name then
+    hash_merge_entries world (false, (Nil : str list), (Nil : Stmt list), env) recv name args
   // Time instance methods. The object carries a single ordinal, so the zone
   // conversions are identity and #to_i hands the ordinal back.
   // ...and it stays a Time after `def t.succ`: that gives the object a
@@ -37748,16 +37831,7 @@ and invoke_with_block0 = fn env -> fn world -> fn blk -> fn (recv: Val) -> fn (n
           | _ -> recv)
        // Hash#merge/merge!/update with a conflict block.
        else if ((str_len name == 5 && str_eq name "merge") || (str_len name == 6 && str_eq name "merge!") || (str_len name == 6 && str_eq name "update")) && (match recv with VHsh _ -> true | _ -> false) then
-         (match recv with
-          | VHsh h ->
-            (if (str_len name == 5 && str_eq name "merge") then (let r9 = mkhash (hash_merge_block world newblk (hderef h) args) in let _ = hsh_class_like recv r9 in r9)
-             // ⚠ the bang forms take each pair AS THEY GO, as ruby's does: a
-             //   block that freezes the hash, or raises, leaves the pairs
-             //   before it in place (test_update5); while the block runs the
-             //   hash counts as iterated, so rehash in it is refused
-             //   (test_update_modify_in_block).
-             else (let _ = hash_update_each world newblk recv h args in recv))
-          | _ -> recv)
+         hash_merge_entries world newblk recv name args
        // String#gsub/sub with a block: the block computes each replacement.
        // The bang forms write the result back and answer nil when nothing
        // changed -- activesupport's Inflector.underscore is `gsub!` with a
@@ -46910,7 +46984,7 @@ and prim_method_raw = fn (recv: Val) -> fn (name: str) -> fn (args: Val list) ->
      //   reference, with a note that the spec asked for something ruby did not
      //   do. ruby 4 does it: the copy keeps both.
      | VHsh hid ->
-       (let cp9 = mkhash (hash_drop_nil (hderef hid)) in
+       (let cp9 = hash_compact_copy hid (hderef hid) in
         let _ = hcbi_copy hid cp9 in
         let _ = (match cp9 with
                  | VHsh d9 ->
@@ -46924,9 +46998,10 @@ and prim_method_raw = fn (recv: Val) -> fn (name: str) -> fn (args: Val list) ->
   else if (str_len name == 8 && str_eq name "compact!") && (match recv with VHsh _ -> true | _ -> false) then
     (match recv with
      | VHsh hid ->
-       (let before9 = hash_len (hderef hid) in
-        let out9 = hash_drop_nil (hderef hid) in
-        let _ = hset hid out9 in
+       (let original9 = hderef hid in
+        let before9 = hash_len original9 in
+        let out9 = hash_drop_nil original9 in
+        let _ = hash_compact_store_from hid hid original9 out9 in
         if hash_len out9 == before9 then VNil else recv)
      | _ -> recv)
   else if (str_len name == 7 && str_eq name "compact") then (match recv with VArr id -> arr_new (val_compact (deref id)) | _ -> (let _ = prim_nm_set_ra recv args (mkstr "compact") in (let _ = (if map_has prim_missing "i" then () else map_set prim_missing "i" (cstr_h "mere-ruby: undefined method 'compact'")) in fail "mere-ruby: undefined method 'compact'")))
@@ -47564,14 +47639,15 @@ and prim_method_raw = fn (recv: Val) -> fn (name: str) -> fn (args: Val list) ->
   // were none). Neither existed.
   else if (str_len name == 7 && str_eq name "compact") && (match recv with VHsh _ -> true | _ -> false) then
     (match recv with
-     | VHsh hid -> mkhash (hash_drop_nil (hderef hid))
+     | VHsh hid -> hash_compact_copy hid (hderef hid)
      | _ -> recv)
   else if (str_len name == 8 && str_eq name "compact!") && (match recv with VHsh _ -> true | _ -> false) then
     (match recv with
      | VHsh hid ->
-       (let before = hash_len (hderef hid) in
-        let out = hash_drop_nil (hderef hid) in
-        let _ = hset hid out in
+       (let original9 = hderef hid in
+        let before = hash_len original9 in
+        let out = hash_drop_nil original9 in
+        let _ = hash_compact_store_from hid hid original9 out in
         if hash_len out == before then VNil else recv)
      | _ -> recv)
   else if (str_len name == 6 && str_eq name "invert") then
@@ -48541,20 +48617,45 @@ and apply_bin_vals = fn world -> fn blk -> fn (op: str) -> fn (a: Val) -> fn (b:
   let _ = map_set e2 "__rb" b in
   eval_e e2 world blk (EBin (op, EVar "__ra", EVar "__rb"))
 
-// Hash#merge with a conflict block: on a duplicate key, the value is
-// block(key, old_value, new_value). Folds every VHsh argument left to right.
-and hash_merge_block = fn world -> fn nb -> fn (base: Val list) -> fn (args: Val list) ->
-  match args with
-  | Nil -> base
-  | Cons (VHsh o, t) -> hash_merge_block world nb (hash_merge_one_block world nb base (hderef o)) t
-  | Cons (_, t) -> hash_merge_block world nb base t
+// Copy the receiver's stored association before merge; incoming pairs use
+// ordinary indexed stores, with a fresh digest only for a newly added entry.
+and hash_merge_needs_entries = fn (recv: Val) -> fn (name: str) -> fn (args: Val list) ->
+  match recv with
+  | VHsh hid9 ->
+    hentry_tracked hid9 || hcbi_fwd hid9 ||
+      (if str_eq name "merge" then false else
+         (let rec mutable_args9 = fn (ys9: Val list) ->
+            (match ys9 with
+             | Cons (VHsh src9, rest9) -> hentry_needed (hderef src9) || mutable_args9 rest9
+             | Cons (_, rest9) -> mutable_args9 rest9
+             | Nil -> false) in
+          mutable_args9 args))
+  | _ -> false
+and hash_merge_entries = fn world -> fn theblk -> fn (recv: Val) -> fn (name: str) -> fn (args: Val list) ->
+  match recv with
+  | VHsh src9 ->
+    (let out9 = (if str_eq name "merge" then
+       (let copy9 = hcopy_shared src9 in
+        let _ = hcbi_copy src9 copy9 in
+        let _ = hsh_class_like recv copy9 in
+        let _ = (match copy9 with
+          | VHsh dst9 ->
+            (let _ = (match hdflt_get src9 with VNil -> () | value9 -> (let _ = hdflt_set dst9 value9 in ())) in
+             match hdproc_get src9 with VProc proc9 -> (let _ = hdproc_set dst9 (VProc proc9) in ()) | _ -> ())
+          | _ -> ()) in
+        copy9)
+      else (let _ = hash_frz_after_block world recv in recv)) in
+     let _ = (match out9 with VHsh dst9 -> hash_update_each world theblk out9 dst9 args | _ -> ()) in
+     out9)
+  | _ -> recv
 
 // Hash#update / #merge! with a block, one pair at a time into the receiver
 and hash_update_each = fn world -> fn nb -> fn (recv: Val) -> fn (h: int) -> fn (args: Val list) ->
+  let (has_block9, _, _, captured9) = nb in
   match args with
   | Nil -> ()
   | Cons (VHsh o, t) ->
-    (let amb = (false, (Nil : str list), (Nil : Stmt list), map_new ()) in
+    (let amb = (false, (Nil : str list), (Nil : Stmt list), captured9) in
      let rec go = fn (xs: Val list) ->
        (match xs with
         | Cons (k, Cons (v, rest)) ->
@@ -48563,7 +48664,7 @@ and hash_update_each = fn world -> fn nb -> fn (recv: Val) -> fn (h: int) -> fn 
            let had9 = hix_has h ci9 cur9 k in
            // (counted as iterated only while the block runs: a new key of
            //  the argument still goes in)
-           let nv = (if had9 then
+           let nv = (if had9 && has_block9 then
                        (let _ = hiter_inc h in
                         let r9 = try_or_msg (fn (u: unit) -> flow_value (run_block world amb nb (Cons (k, Cons (hix_get h ci9 cur9 k, Cons (v, Nil))))))
                                    (fn (m: str) -> (let _ = hiter_dec h in fail m)) in
@@ -48574,21 +48675,14 @@ and hash_update_each = fn world -> fn nb -> fn (recv: Val) -> fn (h: int) -> fn 
            let _ = hput_or_queue_w gc_cenv0 world h (hcbi_on h) k9 nv (fn (u: unit) -> hash_put_wx gc_cenv0 world h (hcbi_on h) (hderef h) k9 nv) in
            go rest)
         | _ -> ()) in
-     let _ = go (hderef o) in
+     let pairs9 = hderef o in
+     let _ = hiter_inc o in
+     let _ = try_or_msg (fn (u9: unit) -> go pairs9)
+                (fn (message9: str) -> (let _ = hiter_dec o in fail message9)) in
+     let _ = hiter_dec o in
      hash_update_each world nb recv h t)
-  | Cons (_, t) -> hash_update_each world nb recv h t
-and hash_merge_one_block = fn world -> fn nb -> fn (base: Val list) -> fn (other: Val list) ->
-  match other with
-  | Nil -> base
-  | Cons (k, rest) ->
-    (match rest with
-     | Cons (v, t) ->
-       let amb = (false, (Nil : str list), (Nil : Stmt list), map_new ()) in
-       let nv = (if hash_haskey base k
-                 then flow_value (run_block world amb nb (Cons (k, Cons (hash_get base k, Cons (v, Nil)))))
-                 else v) in
-       hash_merge_one_block world nb (hash_put base k nv) t
-     | Nil -> base)
+  | Cons (other9, _) ->
+    (let _ = raise_exc world "TypeError" ("no implicit conversion of " ++ conv_gives_name other9 ++ " into Hash") in ())
 
 // ---- sprintf/format/`%` string formatting -------------------------------
 // %[flags][width][.prec]type ; flags: - + 0 space # ; types: d i u s f x X o b c
@@ -66877,6 +66971,11 @@ and vis_names_check = fn world -> fn (cls: str) -> fn (names: str list) ->
     let _ = (if map_has meths0 (cls ++ "#" ++ n)
                 || (if str_eq (lookup_anc world (ancestors_of world cls) n) "" then false else true)
                 || builtin_has_meth cls n
+                // Native aliases live outside the Ruby method table. Named
+                // visibility calls must find them in the receiver's actual
+                // ancestors, including OpenStruct's private raise! alias.
+                || (map_has blt_alias_names n && not (undef_blocked world cls n)
+                    && (if str_eq (blt_alias_lookup world (ancestors_of world cls) n) "" then false else true))
                 || (str_eq cls "Module" && (map_has (name_set "modpriv") n || map_has (name_set "modpub") n))
                 // ⚠ ...and a CLASS's own singleton answers every Class/Module
                 //   instance method -- `new` and `allocate` above all. Without
