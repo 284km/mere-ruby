@@ -16,6 +16,8 @@ state = (ROOT / 'm_state.mere').read_text()
 main = (ROOT / 'main.mere').read_text()
 fiber = (ROOT / 'm_fiber.mere').read_text()
 watermark_base = fiber[fiber.index('let fb_wm_base ='):fiber.index('let fb_wm_now =')]
+interval_reader = fiber[fiber.index('let fb_stack_wm_iv ='):fiber.index('let fb_stack_wm =')]
+direct_reader = fiber[fiber.index('let fb_stack_wm ='):fiber.index('// abandoning a fiber')]
 constants = '\n'.join(re.findall(r'^let (?:arr_)?handle_base = .*;$', state, re.M))
 allocate = state[state.index('let arr_new ='):state.index('// Only the method-metadata cache')]
 watermark = main[main.index('let gc_mark_wm ='):main.index('// A conservative interval')]
@@ -45,6 +47,19 @@ let gc_mark_val = fn live -> fn (v: Val) ->
   | VBind n -> map_set live (n * 8 + 5) 1
   | VNil -> ();
 '''
+reader_context = """let fb_cur = fn (u: unit) -> 0;
+let fb_stack_lohi = fn (i: int) -> (0, 1);
+let fb_stack_depths = fn (i: int) -> fn f -> f 0;
+// The frame has never recorded either watermark. Reject a wrong default
+// before the direct reader can attempt a 2^48-element interval walk.
+let fb_wm_get = fn (b: int) -> fn (dflt: int) ->
+  if b % 4 == 1 && dflt != arr_handle_base
+  then fail "Array watermark reader used Object base" else dflt;
+let fb_wm_now = fn (k: int) -> fb_wm_base k + (if k == 1 then 2 else 0);
+let fb_cw_get = fn (c: int) -> fn (dflt: int) -> dflt;
+let scope_ids = vec_new ();
+let _ = vec_push scope_ids 0;
+"""
 checks = '''let require = fn (ok: bool) -> fn (message: str) -> if ok then () else fail message;
 let array = arr_new Nil;
 let array_id = match array with VArr n -> n | _ -> 0;
@@ -58,13 +73,42 @@ let _ = require (not (map_has live (array_id * 8 + 2))) "object candidate rooted
 let _ = gc_mark_cand live array_id;
 let _ = require (map_has live (array_id * 8 + 2)) "array candidate was lost";
 let _ = require (map_len live == 2) "unexpected conservative roots";
-let _ = print "untyped object and array candidates retain only their own kind";
+let intervals = vec_new ();
+let _ = fb_stack_wm_iv 0 (fn (k: int) -> fn (lo: int) -> fn (up: int) ->
+  let _ = require (k == 1 && lo == arr_handle_base && up == arr_handle_base + 2) "incorrect unset Array interval" in
+  vec_push intervals k);
+let _ = require (vec_len intervals == 1) "missing running Array interval";
+let ids = vec_new ();
+let _ = fb_stack_wm 0 (fn (k: int) -> fn (n: int) ->
+  let _ = require (k == 1 && n >= arr_handle_base && n < arr_handle_base + 2) "incorrect unset Array id" in
+  vec_push ids n);
+let _ = require (vec_len ids == 2) "missing running Array ids";
+// An unwritten suspended frame has no allocation interval to enumerate.
+let _ = fb_stack_wm_iv 1 (fn (k: int) -> fn (lo: int) -> fn (up: int) -> require false "unexpected suspended interval");
+let _ = fb_stack_wm 1 (fn (k: int) -> fn (n: int) -> require false "unexpected suspended id");
+let _ = print "candidate kinds and both unset-watermark readers preserve their domains";
 0
 '''
-source = constants + '\n' + prefix + allocate + watermark_base + watermark + candidate + checks
-for label, text in [('fixed', source), ('overlap', source.replace(
+def fixture(interval, direct):
+    return (constants + '\n' + prefix + allocate + watermark_base + reader_context
+            + interval + direct + watermark + candidate + checks)
+
+
+source = fixture(interval_reader, direct_reader)
+old_default = 'fb_wm_get b handle_base'
+current_default = 'fb_wm_get b (fb_wm_base k)'
+assert current_default in interval_reader and current_default in direct_reader
+controls = [
+    ('fixed', source, None),
+    ('overlap', source.replace(
         re.search(r'^let arr_handle_base = .*;$', constants, re.M).group(),
-        'let arr_handle_base = handle_base;'))]:
+        'let arr_handle_base = handle_base;'), 'object candidate rooted an unrelated array'),
+    ('interval-old-base', fixture(interval_reader.replace(current_default, old_default), direct_reader),
+     'Array watermark reader used Object base'),
+    ('direct-old-base', fixture(interval_reader, direct_reader.replace(current_default, old_default)),
+     'Array watermark reader used Object base'),
+]
+for label, text, expected_error in controls:
     mere = out / (label + '.mere')
     c = out / (label + '.c')
     binary = out / label
@@ -75,8 +119,8 @@ for label, text in [('fixed', source), ('overlap', source.replace(
     result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
     (out / (label + '.stdout')).write_text(result.stdout)
     (out / (label + '.stderr')).write_text(result.stderr)
-    if label == 'fixed':
+    if expected_error is None:
         assert result.returncode == 0 and not result.stderr, result
     else:
-        assert result.returncode != 0 and 'object candidate rooted an unrelated array' in result.stderr, result
+        assert result.returncode != 0 and expected_error in result.stderr, result
     print(label, 'control passed', flush=True)
