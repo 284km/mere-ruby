@@ -8,9 +8,9 @@ raise 'mixed live identities collide' unless ids.uniq.length == ids.length
 raise 'identity dispatch differs' unless samples.all? do |object|
   identity.bind_call(object) == object.__id__
 end
-# Exercise the existing reverse-lookup domains. Container/Proc/Binding/Regexp
-# enumeration is separate from the identity-domain allocation being tested.
-raise 'identity reverse lookup changed' unless samples.values_at(0, 1, 6, 7, 9).all? do |object|
+# Exercise the reverse-lookup domains, including the separate internal Array
+# handles. Public identity serials must still round-trip before and after GC.
+raise 'identity reverse lookup changed' unless samples.values_at(0, 1, 2, 6, 7, 9).all? do |object|
   ObjectSpace._id2ref(object.__id__).equal?(object)
 end
 puts 'mixed heap identities and reverse lookup agree'
@@ -49,4 +49,5 @@ end
 GC.start
 raise 'a live identity changed after collection' unless samples.map { |object| object.__id__ } == ids
 raise 'String identity reverse lookup changed' unless ObjectSpace._id2ref(strings.last.__id__).equal?(strings.last)
+raise 'Array identity reverse lookup changed' unless ObjectSpace._id2ref(arrays.last.__id__).equal?(arrays.last)
 puts 'large live heap identity domains remain separate after collection'
