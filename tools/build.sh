@@ -113,6 +113,12 @@ if ! grep -q '__lang_mem_trim' mr.c; then
   echo 'build.sh: mr.c predates Mere v0.1.729 (cached regions are not zeroed); use the pinned Mere compiler' >&2
   exit 2
 fi
+# Weak values must not become roots through an unrelated neighboring native
+# allocation. Keep this requirement for --cc-only builds as well as new emits.
+if ! grep -q '^#define __LANG_ALLOCATION_BOUNDS 1$' mr.c; then
+  echo 'build.sh: mr.c lacks allocation-bounded native scanning; use Mere v0.1.734 or newer' >&2
+  exit 2
+fi
 # Reject a runtime that silently changes the compiler's native default.
 if ! printf '%s\n' '#include "mr.c"' \
   '#if !defined(__LANG_REGION_CACHE_CAP) || __LANG_REGION_CACHE_CAP != 64' \

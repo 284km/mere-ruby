@@ -68,7 +68,7 @@ Divergences understood and deliberately left are in
 [KNOWN_GAPS.md](KNOWN_GAPS.md); results that move between runs of the same
 code are listed in [unittest/README.md](unittest/README.md#known-noise-results-that-move-without-the-change).
 
-Use the [pinned Mere compiler source](https://github.com/merelang/mere/tree/72bb0d0980f22c067c323695815c15bc20331898)
+Use the [pinned Mere compiler source](https://github.com/merelang/mere/tree/78d773ba0bec611b50e23392b2e37d96302eeaf8)
 for native builds: it is the `MERE_REF` CI builds with (Mere 0.1.733), and
 `mere.toml` asks for Mere 0.1.731 or later, the oldest the source builds on. Anonymous Class/Module metadata collection requires its
 candidate string-root scanning and bounded-word string Map hashing.

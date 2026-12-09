@@ -30,6 +30,7 @@ announce a number before using it.
 | 930–959 | Rails: activesupport, activemodel, actionview, actionpack, activejob, actionmailer (Rails-1) |
 | 960–979 | Rails: activerecord (Rails-2) |
 | 980–999 | process, CI and anything else |
+| 1200–1249 | process, CI and anything else |
 
 When a range runs out, add the next free block of 50 for that stream to this
 table in the same PR that first needs it.

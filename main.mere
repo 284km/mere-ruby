@@ -1790,15 +1790,18 @@ let gc_mark_roots = fn metadata -> fn env -> fn live ->
            let _ = fr 1 in
            let rec slots = fn (k: int) ->
              (if k >= vec_len vm_pool then ()
-              else (let _ = (if map_has free k then ()
-                             else (let (stk, regs) = vec_get vm_pool k in
-                                   // (...and the tree of the program the frame
-                                   //  runs: vm_enter names it in the env only
-                                   //  where a Proc could outlive the frame)
-                                   let _ = vm_live_mark (vec_get regs 13) in
-                                   let sp = vec_get regs 0 in
-                                   let rec each = fn (i: int) -> (if i >= sp || i >= vec_len stk then () else (let _ = gc_mark_val live (vec_get stk i) in each (i + 1))) in
-                                   each 0)) in
+              else (let (stk, regs) = vec_get vm_pool k in
+                    let unused = map_has free k in
+                    let sp = (if unused then 0 else vec_get regs 0) in
+                    let _ = (if unused then () else vm_live_mark (vec_get regs 13)) in
+                    let rec each = fn (i: int) ->
+                      (if i >= vec_len stk then ()
+                       else (let _ = (if i < sp then gc_mark_val live (vec_get stk i)
+                                      // These slots cannot be read by the VM.
+                                      // Leave live C temporaries and arenas intact.
+                                      else (match vec_get stk i with VNil -> () | _ -> vec_set stk i VNil)) in
+                             each (i + 1))) in
+                    let _ = each 0 in
                     slots (k + 1))) in
            slots 0) in
   // (a `break` value on its way out of Lazy#each)
@@ -2474,6 +2477,20 @@ let gc_weak_prune = fn live ->
               let _ = map_delete weak_own s9 in
               go (i + 1))) in
      go 0);
+// Count weak statistics on the collector's stack, so the observer's map
+// pointers and callback environments cannot become roots on the caller.
+let gc_weak_count = fn (u9: unit) ->
+    if map_len weak_k == 0 then 0 else
+    (let n9 = vec_new () in
+     let _ = vec_push n9 0 in
+     let markable9 = fn (v9: Val) -> match v9 with
+       | VObj _ -> true | VStr _ -> true | VArr _ -> true | VHsh _ -> true
+       | VProc _ -> true | VClass _ -> true | VExc _ -> true | VRegex _ -> true
+       | _ -> false in
+     let _ = map_iter weak_k (fn (slot9: int) -> fn (key9: Val) ->
+       vec_set n9 0 (vec_get n9 0 + (if markable9 key9 then 1 else 0)
+                     + (if markable9 (map_get weak_v slot9) then 1 else 0))) in
+     vec_get n9 0);
 let gc_collect = fn env -> fn world ->
   region GCC {
     let (meths, sup, ocls, ivars) = world in
@@ -2509,6 +2526,7 @@ let gc_collect = fn env -> fn world ->
     let _ = (if gclog then print_err ("gc: BEGIN ivars=" ++ str_of_int (map_len ivars) ++ " arr=" ++ str_of_int (map_len arr_store) ++ " str=" ++ str_of_int (str_count ())
                                  ++ " bytes=" ++ str_of_int (gc_store_bytes ()) ++ " base=" ++ str_of_int (vec_get gc_knob 1)
                                  ++ " stub=" ++ str_of_int (vec_get gc_knob 12)) else ()) in
+    let weak_seen9 = gc_weak_count () in
     let live = gc_live_new () in
     let metadata = gc_metadata_new () in
     let _ = gc_hng_ids_build () in
@@ -2533,6 +2551,8 @@ let gc_collect = fn env -> fn world ->
     // (the ISeq VM's trees nothing names any more: m_state's vm_sweep)
     let _ = vm_sweep meths snap_meths bx_meth in
     let _ = gc_weak_prune live in
+    let _ = map_set gc_state "weak_seen" weak_seen9 in
+    let _ = map_set gc_state "weak_kept" (gc_weak_count ()) in
     // Only enqueue here. Ruby callbacks may allocate, collect recursively or
     // change the registry; none may execute while mark/sweep is in progress.
     let _ = map_iter fin_targets (fn (id: int) -> fn (key: int) ->
@@ -3010,19 +3030,6 @@ let gc_collect = fn env -> fn world ->
 let gc_off_env = map_new ();
 let gc_collect_any = fn env -> fn world ->
   let before9 = gc_cpu_ns () in
-  let countweak9 = fn (u9: unit) ->
-    if map_len weak_k == 0 then 0 else
-    (let n9 = vec_new () in
-     let _ = vec_push n9 0 in
-     let markable9 = fn (v9: Val) -> match v9 with
-       | VObj _ -> true | VStr _ -> true | VArr _ -> true | VHsh _ -> true
-       | VProc _ -> true | VClass _ -> true | VExc _ -> true | VRegex _ -> true
-       | _ -> false in
-     let _ = map_iter weak_k (fn (slot9: int) -> fn (key9: Val) ->
-       vec_set n9 0 (vec_get n9 0 + (if markable9 key9 then 1 else 0)
-                     + (if markable9 (map_get weak_v slot9) then 1 else 0))) in
-     vec_get n9 0) in
-  let weak9 = countweak9 () in
   let by9 = (if flag_on gc_state "explicit" then 1 else 0) in
   let _ = (if fb_off_stack then
     (let _ = map_set gc_off_env 0 env in
@@ -3033,8 +3040,6 @@ let gc_collect_any = fn env -> fn world ->
   else gc_collect env world) in
   let after9 = gc_cpu_ns () in
   let _ = map_set gc_state "latest_by" by9 in
-  let _ = map_set gc_state "weak_seen" weak9 in
-  let _ = map_set gc_state "weak_kept" (countweak9 ()) in
   // Lazy public object-id observations are metadata, not roots. Reclaim them
   // at this boundary without touching the collector's marking or sweeping.
   let gone9 = vec_new () in
@@ -17517,7 +17522,46 @@ and invoke_val_c0_raw = fn env -> fn world -> fn blk -> fn (recv0: Val) -> fn (n
               | _ -> undef_call_exc world recv0 name0 args0 (fn (u: unit) -> local_vars_of env))
         else fail message)
   else invoke_val_c0_inner env world blk recv0 name0 args0 vischeck native_vcall9
+and native_gc_start = fn env -> fn world ->
+      (let _ = map_set gc_state "explicit" 1 in
+       let _ = (if gc_safe_now () then
+         (let _ = (if fb_off_stack then () else map_set gc_state "oncall" 1) in
+          let _ = gc_collect_any env world in
+          // a flag set in place: a key set and deleted at every call was a
+          // copy of "oncall" into the default region each time
+          let _ = map_set gc_state "oncall" 0 in
+          let _ = fin_drain world in
+          VNil)
+       // ...and in the middle of a body, on a stack of its own (note 270), where
+       // this build has one
+       else if gc_collect_off_stack world then (let _ = fin_drain world in VNil)
+       else
+         (let _ = map_set gc_state "n" ((if map_has gc_state "n" then map_get gc_state "n" else 0) + 1) in let _ = vec_set atr_gc 0 (map_get gc_state "n") in
+          let _ = vec_set gc_knob 5 1 in
+          VNil)) in
+       // An explicit collection also returns unused native region caches and
+       // allocator pages to the OS. Active arenas and the automatic collector's
+       // thresholds are unchanged; non-native backends have nothing to trim.
+       let _ = map_set gc_state "explicit" 0 in
+       let _ = mem_trim () in VNil)
 and invoke_val_c0_inner = fn env -> fn world -> fn blk -> fn (recv0: Val) -> fn (name0: str) -> fn (args0: Val list) -> fn (vischeck: bool) -> fn (native_vcall9: int) ->
+  // Reserve the large builtin dispatcher's native temporaries only when
+  // that dispatcher is needed. Otherwise stale slots can root a finished
+  // return while an ordinary GC.start suspends its caller.
+  if str_eq name0 "start" && (match recv0 with VClass c9 -> str_eq c9 "GC" | _ -> false)
+     && map_len hook_flags == 0
+     && (if prim_user_has world recv0 name0 || cls_meth_own world "GC" name0 then false else true)
+     && (if cls_sng_undef world recv0 name0 then false else true)
+     && (if map_len builtin_alias == 0 then true else
+           (let original9 = blt_alias_lookup world (ancestors_of world "(sng:GC)") name0 in
+            str_eq original9 "" || str_eq original9 "start"))
+     && (map_len ref_active == 0 || str_eq (refined_impl_for world recv0 name0) "")
+     && (if meth_private world "(sng:GC)" name0 || meth_protected world "(sng:GC)" name0 then false else true)
+  then (let message9 = builtin_arity_msg world recv0 name0 args0 in
+        if str_eq message9 "" then native_gc_start env world
+        else raise_exc world "ArgumentError" message9)
+  else invoke_val_c0_dispatch env world blk recv0 name0 args0 vischeck native_vcall9
+and invoke_val_c0_dispatch = fn env -> fn world -> fn blk -> fn (recv0: Val) -> fn (name0: str) -> fn (args0: Val list) -> fn (vischeck: bool) -> fn (native_vcall9: int) ->
   // the count comes first: ruby refuses a wrong number of arguments before it
   // looks at what they are.
   let __am = builtin_arity_msg world recv0 name0 args0 in
@@ -25969,27 +26013,7 @@ and invoke_val_c0_inner = fn env -> fn world -> fn blk -> fn (recv0: Val) -> fn 
     //   count spec calls GC.start inside a block and expects GC.count to move),
     //   with the real one requested for the next safepoint.
     else if str_eq c "GC" && (str_len name == 5 && str_eq name "start") then
-      (let _ = map_set gc_state "explicit" 1 in
-       let _ = (if gc_safe_now () then
-         (let _ = (if fb_off_stack then () else map_set gc_state "oncall" 1) in
-          let _ = gc_collect_any env world in
-          // a flag set in place: a key set and deleted at every call was a
-          // copy of "oncall" into the default region each time
-          let _ = map_set gc_state "oncall" 0 in
-          let _ = fin_drain world in
-          VNil)
-       // ...and in the middle of a body, on a stack of its own (note 270), where
-       // this build has one
-       else if gc_collect_off_stack world then (let _ = fin_drain world in VNil)
-       else
-         (let _ = map_set gc_state "n" ((if map_has gc_state "n" then map_get gc_state "n" else 0) + 1) in let _ = vec_set atr_gc 0 (map_get gc_state "n") in
-          let _ = vec_set gc_knob 5 1 in
-          VNil)) in
-       // An explicit collection also returns unused native region caches and
-       // allocator pages to the OS. Active arenas and the automatic collector's
-       // thresholds are unchanged; non-native backends have nothing to trim.
-       let _ = map_set gc_state "explicit" 0 in
-       let _ = mem_trim () in VNil)
+      native_gc_start env world
     else if str_eq c "GC" && ((str_len name == 6 && str_eq name "enable") || (str_len name == 7 && str_eq name "disable")) then
       // ruby answers the state BEFORE the call: enable on an enabled GC is
       // false, and disable on an enabled one is false too -- the answer is

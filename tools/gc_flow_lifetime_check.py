@@ -35,6 +35,7 @@ def main():
     cases = [ROOT / 'corpus' / name for name in (
         '1074_a_landed_return_value_is_not_kept.rb',
         '1166_gc_keeps_values_while_control_flow_unwinds.rb',
+        '1200_gc_start_uses_ordinary_method_routing.rb',
     )]
     metadata = {
         'binary': str(binary),
