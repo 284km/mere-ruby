@@ -10629,6 +10629,10 @@ and run_block0x = fn world -> fn encl -> fn theblk -> fn (argvals: Val list) -> 
   let rfprev9 = (if ref_on () then ref_enter_env cenv else 0 - 1) in
   // (its label -- `block in X`, `block (N levels) in X` -- is computed from
   // this frame's env when a backtrace asks for it: block_label)
+  // A reused depth still has the preceding block/method's allocation lower
+  // bounds. Initialize this invocation before parameter binding or its first
+  // safepoint, even when the VM body has no new line event.
+  let _ = fb_wm_put (bcd9 * 8) in
   let _ = cd_set (bcd9 + 1) in
   let _ = map_set_si call_names_s bcd9 blk_frame_mark in
   let _ = map_set call_lines bcd9 (cur_line ()) in
@@ -67580,7 +67584,16 @@ and exec_stmt_region_result = fn env -> fn world -> fn blk -> fn (s: Stmt) -> fn
     }
 and run_stmts = fn env -> fn world -> fn blk -> fn (prog: Stmt list) ->
   let _ = (if map_len bi_skip > 0 then map_clear bi_skip else ()) in
-  run_stmts_result env world blk prog false
+  // Enter a VM body before allocating the evaluator dispatcher's C frame.
+  // Inactive branches there have native argument temporaries which can
+  // retain earlier values while a VM builtin suspends for collection.
+  match prog with
+  | Cons (SLineQ n, Cons (SFile f, Cons (SVm (id9, g9), Nil))) when str_eq f (cur_file ()) ->
+    (let _ = (if n < 0 then () else cur_line_set n) in
+     vm_body_run env world blk id9 g9)
+  | Cons (SLine n, Cons (SFile f, Cons (SVm (id9, g9), Nil))) when n < 0 && str_eq f (cur_file ()) ->
+    vm_body_run env world blk id9 g9
+  | _ -> run_stmts_result env world blk prog false
 and vm_body_run = fn env -> fn world -> fn blk -> fn (id: int) -> fn (gen: int) ->
   let _ = fb_wm_stmt () in
   let _ = (if map_len sch_live > 1 then sch_tick world else ()) in
@@ -68509,6 +68522,22 @@ and lex_pack_env = fn env ->
      c9 ++ chr 13 ++ n9 ++ (if rid9 > 0 then chr 14 ++ str_of_int rid9 else ""))
   else lex_pack ()
 and exec_stmt = fn env -> fn world -> fn blk -> fn (s: Stmt) ->
+  // Enter expression and VM bodies before the other statement cases reserve
+  // their native argument temporaries. A stopped expression otherwise scans
+  // stale local-environment pointers in those inactive cases' stack slots.
+  match s with
+  | SExpr e -> exec_stmt_expr env world blk e
+  | SVm (id, gen) -> vm_enter env world blk id gen
+  | _ -> exec_stmt_other env world blk s
+and exec_stmt_expr = fn env -> fn world -> fn blk -> fn e ->
+  let barecall = (match e with
+                  | ECall (_, cargs) -> gc_args_simple cargs
+                  | _ -> false) in
+  let _ = (if barecall then map_set gc_bare "y" 0 else ()) in
+  let v = eval_e env world blk e in
+  let _ = (if map_len gc_bare > 0 && map_has gc_bare "y" then map_delete gc_bare "y" else ()) in
+  FNext v
+and exec_stmt_other = fn env -> fn world -> fn blk -> fn (s: Stmt) ->
   match s with
   | SBranchTargets _ -> FNext VNil
   // A line marker: remember where we are, and answer VNil. The parser puts it
@@ -68594,14 +68623,7 @@ and exec_stmt = fn env -> fn world -> fn blk -> fn (s: Stmt) ->
              | Nil -> out_emit world "\n"
              | vs -> puts_each world vs) in
     FNext VNil
-  | SExpr e ->
-    let barecall = (match e with
-                    | ECall (_, cargs) -> gc_args_simple cargs
-                    | _ -> false) in
-    let _ = (if barecall then map_set gc_bare "y" 0 else ()) in
-    let v = eval_e env world blk e in
-    let _ = (if map_len gc_bare > 0 && map_has gc_bare "y" then map_delete gc_bare "y" else ()) in
-    FNext v
+  | SExpr e -> exec_stmt_expr env world blk e
   // a plain local -- lowercase or `_` first, no `::` -- skips the tests below
   // for a global, a constant and a scoped constant, which it took twice per
   // `i += 1` (and const_opassign answers only for a constant or a variable
@@ -74622,6 +74644,14 @@ and vm_loop = fn env -> fn world -> fn blk -> fn cd -> fn (ct: (int * int * int 
 // event) or a protected region, or a jump out of [lo, hi): the pc reached
 and vm_run_stmt = fn env -> fn world -> fn blk -> fn cd -> fn st -> fn (pc: int) -> fn (lo: int) -> fn (hi: int) ->
   let nx = vm_step env world blk cd st pc in
+  let ends = vm_stmt_poll env world st pc nx in
+  if nx < lo || nx >= hi || ends then nx
+  else
+    (let (code, _, _, vcb, vcn) = cd in
+     if vc code (vcb + nx) 5 % 4 != 0 then nx else vm_run_stmt env world blk cd st nx lo hi)
+and vm_stmt_poll = fn env -> fn world -> fn st -> fn (pc: int) -> fn (nx: int) ->
+  // This step has returned: allocate its polling temporaries only now,
+  // outside the C frame scanned while a builtin in vm_step collects.
   // (a jump back -- a loop's next turn, which need start no statement:
   //  `c += 1 while run` -- is where another thread gets its turn and a
   //  trapped signal runs, as run_stmts gives them between statements)
@@ -74647,10 +74677,7 @@ and vm_run_stmt = fn env -> fn world -> fn blk -> fn cd -> fn st -> fn (pc: int)
                        if vec_get regs9 0 == 0 then (let _ = vm_stack_wind st in fb_wm_stmt ()) else ()) in
               gc_point_finalizers world)
            else ()) in
-  if nx < lo || nx >= hi || ends then nx
-  else
-    (let (code, _, _, vcb, vcn) = cd in
-     if vc code (vcb + nx) 5 % 4 != 0 then nx else vm_run_stmt env world blk cd st nx lo hi)
+  ends
 // A program run in the frame `env`: the value it leaves and how it left
 // (0 leave, 1 return, 2 break, 3 next, 4 retry, 5 redo, 6 the exception
 // again). The stack and its registers are this run's own and go with its
