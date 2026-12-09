@@ -52,19 +52,35 @@ Completed local checks at this point:
   lifecycle contracts, and candidate-scan scaling/sanitizer controls pass.
 - Required compiler gate inventory: 204 checks, including the new allocation
   gate; assignment and failure-propagation controls pass.
-- macOS flow-lifetime checker: 60/60; related GC/Fiber/ObjectSpace controls:
-  112/112. Native Linux arm64 final-runtime checker: 60/60.
-- macOS VM corpus: 1,047/1,047, zero fallback, zero differences.
+- Final-runtime flow-lifetime checker: macOS 60/60 and native Linux arm64 60/60;
+  related GC/Fiber/ObjectSpace controls before the additional cap: 112/112.
+- macOS and final-runtime native Linux arm64 ordinary corpus: 1,047/1,047 with
+  Hash index ON and OFF. Both VM sweeps: 1,047/1,047, zero fallback or differences.
+- Paired Ubuntu x86-64 VM/stress 20/50 series: allocation-bounded candidate
+  512/512; source-only control 511/512, failing once at stress20/indexOFF.
+  Each of the four index/stress groups has 128 repetitions per binary, with
+  binaries alternating at the same executable pathname in a complete prefix.
+- Generated C passes all four C language modes at O0/O2, UBSan, and type/block/
+  growth alignment poison controls on macOS and local Ubuntu x86-64. The block
+  witness now checks declared alignment independently of header size: the new
+  header field fills former padding, so changing alignof no longer changes size.
 
-The macOS binary and emulated-x86 paired series above precede restoration of the
-scanner's existing region-used-end clamp. Their emitted C is byte-identical to
-the final runtime after removing that one additional clamp line. Final Linux
-arm64 runs include both the region-used-end and allocation-end clamps.
+The macOS full sweeps, related controls and emulated-x86 paired series precede
+restoration of the scanner's existing region-used-end clamp. Their emitted C is
+byte-identical to the final runtime after removing that one additional clamp
+line. The final macOS lifetime checker and all final Linux arm64 runs include
+both the region-used-end and allocation-end clamps.
 
-Full macOS ordinary-corpus, final-runtime native Linux corpus, and the paired
-Ubuntu 24.04 x86-64 VM/stress 20/50 series are still running. Hosted CI and the
-compiler dependency review remain pending; this PR stays draft. Ubuntu x86-64
-local execution is Docker emulation on Apple silicon, not native hosted Ubuntu.
+The [machine-readable receipt](2026-12-10-gc417-stress-followup.json) records
+source/input/binary hashes, grouped counts, every failed transcript in the
+retained series, and harness corrections. Five current gem workflows also used
+an older independent compiler pin; all now use the same bounded-scan compiler.
+Historical replay pins remain historical.
+
+Hosted CI and the compiler dependency review remain pending; this PR stays
+draft. Actual Rails issue #312 acceptance still needs its fresh-native-install
+and unchanged-file runs. Ubuntu x86-64 local execution is Docker emulation on
+Apple silicon, not native hosted Ubuntu.
 The reported four-seed 125-to-129 MB benchmark has no supplied program/seeds and
 is not claimed reproduced or repaired. No general reachability or performance
 acceptance follows from the finite local checks.
